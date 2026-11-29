@@ -173,10 +173,14 @@ ensure_headers() {
         log "  headers for $k absent (pass --install-headers to fix)"
         return 1
     fi
+    # Capture first, grep later: `apt-cache policy | grep -q` under pipefail fails when
+    # grep exits early and apt-cache dies of SIGPIPE (rc 141) - the old pipeline kept
+    # reporting "no headers package found" for kernels whose headers were in the repo
+    # (2026-11-16 and 2026-11-29, both times fixed by hand).
     for pkg in "proxmox-headers-$k" "linux-headers-$k"; do
-        if apt-cache policy "$pkg" 2>/dev/null | grep -q 'Candidate: [0-9]'; then
-            break
-        fi
+        case "$(apt-cache policy "$pkg" 2>/dev/null | sed -n 's/^  Candidate: //p')" in
+            [0-9]*) break ;;
+        esac
         pkg=""
     done
     [ -n "$pkg" ] || { log "  no headers package found for $k"; return 1; }

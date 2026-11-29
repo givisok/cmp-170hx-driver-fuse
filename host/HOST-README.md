@@ -1,27 +1,36 @@
 # CMP 170HX × 3 — эксплуатационная документация (Proxmox pve, 192.168.1.11)
 
-Обновлено: 2026-11-16. Поддерживается вместе с агентом ZCode (память: proxmox-cmp170hx-cmpunlocker).
+Обновлено: 2026-11-29. Поддерживается вместе с агентом ZCode (память: proxmox-cmp170hx-cmpunlocker).
 
 ## Текущее рабочее состояние
 
 | Компонент | Значение |
 |---|---|
-| PVE | pve-manager **9.2.28** (обновлён 2026-11-16 вместе с ядром, без инцидентов) |
-| Ядро (default) | **7.0.14-29-z2p-pve** — собственная сборка, грузится автоматически (суффикс `-z2p` сортируется выше стока); fallback = 7.0.14-28-z2p-pve (GRUB Advanced, модули на месте) |
-| Драйвер | nvidia-open **615.71.09** userspace + модули cmpunlocker v0.5 (патчи под наше железо) |
-| Карты | 3× CMP 170HX (10de:20c2, шины 05/06/09, за PLX PEX8747) = **3× 65536 MiB**, PCIe Gen2 |
-| BAR1 | 3× **32GB статично** — выдаётся quirk'ом ядра ДО нумерации шины (лотереи раскладки нет) |
-| CUDA | контексты и аллокации проверены (persistence mode ОБЯЗАТЕЛЕН — сервис nvidia-persistenced) |
-| Сервисы | nvidia-persistenced.service, cmpunlocker-passthrough.service, gen2.service, cmpunlocker-modules.timer (6ч) |
-| vLLM | CT **101** (qwen38fn, onboot=1) + CT 102 (hermes). После ребута хоста vLLM поднимается сам ~3-5 мин |
+| PVE | pve-manager **9.3.1** (обновлён 2026-11-29 вместе с ядром, без инцидентов) |
+| Ядро (default) | **7.0.14-31-z2p-pve** — собственная сборка, грузится автоматически (при равном релизе суффикс `-z2p` ставит её выше стока). Далее в меню: сток `7.0.14-31-pve` (без quirk'а BAR1 — только как запасной), fallback **7.0.14-29-z2p-pve** (GRUB Advanced, модули на месте) |
+| Драйвер | nvidia-open **615.71.09** userspace + модули cmpunlocker v0.5 с локальными патчами ([`cmpunlocker/LOCAL-CHANGES.md`](../cmpunlocker/LOCAL-CHANGES.md)) |
+| Опции модуля | `/etc/modprobe.d/cmpunlocker-a100-ss.conf`: `options nvidia cmp_a100_ss=1 cmp_lmr=0x28b` — SS0/SS1 A100-карты + 80 GiB на CMP-паре |
+| Карты | 2× CMP 170HX (`10de:20c2`, шины 05/06) + 1× CMP 170HX, перестращенная под A100 PCIe 80GB (`10de:20b5`, шина 09); все за PLX PEX8747 = **3× 81920 MiB** (79.3 GiB доступно программе), PCIe **Gen3 x16 / x16 / x8** |
+| BAR1 | 3× **32GB**: CMP-паре — quirk'ом ядра 9902 ДО нумерации шины; A100-карте — `gen3.service` (BIOS не назначает её BAR'ы) |
+| Сервисы | nvidia-persistenced.service, gen3.service, cmpunlocker-modules.timer (6ч); GPU-панель веб-морды — `/usr/local/sbin/pve-gpu-panel` (переустанавливается сама через apt-хук `99-pve-gpu-panel` после апгрейда pve-manager) |
+| vLLM | CT **101** (qwen38fn, onboot=1) + CT 102 (hermes). После ребута хоста vLLM поднимается сам: 2026-11-29 от `reboot` до HTTP 200 — **5 мин 54 с** |
 
 Проверка за 10 секунд:
 
 ```bash
-nvidia-smi --query-gpu=index,pci.bus_id,memory.total,pcie.link.gen.current --format=csv
-dmesg | grep "BAR1 REBAR"   # должно быть ×3: "programmed to 32GB before enumeration"
-dmesg | grep "final size"   # ×3: 32768 MB
+cat /sys/module/nvidia/parameters/cmp_a100_ss                 # 1
+nvidia-smi --query-gpu=index,name,memory.total,pcie.link.gen.current,pcie.link.width.current --format=csv
+journalctl -b -k  | grep -E "BAR1 REBAR programmed|CMP BAR1: final size|A100 SS unlock|POST-WRITE SS0"
+journalctl -b -u gen3.service; tail /var/log/gen3.log
+cmpunlocker-kernel-modules --check
 ```
+
+Ожидаемо: `cmp_a100_ss=1`; 3× 81920 MiB, Gen3 x16/x16/x8; `BAR1 REBAR programmed` ×2 (CMP-пара), `final size = 32768 MB` ×2;
+`POST-WRITE SS0=0x88888888 SS1=0x00000008 … LMR=0x0000028b` ×2 и `A100 SS unlock SS0 …->0x88888888 SS1 …->0x00000008`;
+в `gen3.log` — по строке `link 0000:0x:00.0 speed=Gen3 width=x…` на карту и `gen3-boot finished`.
+Регистры напрямую: `python3 /root/a100-work/gpu_regs.py` (SS0/SS1/LMR всех трёх карт).
+
+**Не переживает ребут:** лимит мощности A100-карты. `nvidia-smi -i 0000:09:00.0 -pl 250` (стоял с 2026-11-29 18:33, после ребута сбрасывается на 300 Вт — вернуть вручную).
 
 ## Как всё устроено
 
@@ -33,42 +42,71 @@ dmesg | grep "final size"   # ×3: 32768 MB
 3. **Авто-обновление модулей**: хук `/etc/kernel/postinst.d/99-cmpunlocker-modules` + таймер (6ч) + скрипт `/usr/local/sbin/cmpunlocker-kernel-modules` — сами пересобирают NVIDIA-модули под новые ядра. Проверка: `cmpunlocker-kernel-modules --check`.
 4. **Persistence**: без него CUDA мертва (cuCtxCreate=OOM) — сервис nvidia-persistenced держит карты.
 
-## ⚠️ При обновлении Proxmox (новое ядро 7.0.15+)
+## ⚠️ При обновлении Proxmox
 
-Новое стоковое ядро станет дефолтом и ВЕРНЁТ лотерею BAR1. Нужно пересобрать z2p:
+Порядок, проверенный 2026-11-29 (29-z2p → 31-z2p, pve 9.2.28 → 9.3.1). Скрипты — в [update/](update/README.md),
+рабочий каталог обновления `$WORK` (в тот раз `/root/upgrade-20261129`). Обозначения: `<старый>` — рабочее
+z2p-ядро, `<новый>` — релиз из репозитория (например `7.0.14-31`).
 
 ```bash
+# 0. До всего: baseline и сохранённое состояние в $WORK (nvidia-smi -q, journalctl -b -k, dpkg -l,
+#    /boot/grub/grub.cfg, /etc/default/grub, pct config 101, репо-копии cmpunlocker-a100-ss.conf и gen3-boot)
+apt-get update && apt list --upgradable && apt-get -s dist-upgrade          # должно быть 0 к удалению
+apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade
+# сток-ядро <новый>-pve встало первым в GRUB — а это лотерея BAR1. Сразу убрать его из /boot (ловушка 10):
+mkdir -p /boot/.trial-hidden && mv /boot/vmlinuz-<новый>-pve /boot/.trial-hidden/ && update-grub
+apt-get install -y --no-install-recommends proxmox-headers-<новый>-pve      # до z2p-headers (ловушка 6)
+cmpunlocker-kernel-modules --kernel <новый>-pve                             # модули под сток (запас)
+
 cd /root/kernel-p2p/pve-kernel
-git fetch origin; git checkout origin/master        # свежие исходники
-# патчи 9901/9902 лежат в patches/kernel/ (untracked, переживают checkout) — проверить ls
+cp -p proxmox-kernel-<старый>-z2p-pve_*.deb proxmox-headers-<старый>-z2p-pve_*.deb $WORK/   # make clean их сотрёт
+git checkout -- Makefile && git fetch origin && git checkout -q origin/master
 sed -i 's/^KREL_EXTRA=.*/KREL_EXTRA=-z2p/' Makefile
-git submodule update --init --depth 1 submodules/ubuntu-kernel submodules/zfsonlinux
-(cd submodules/zfsonlinux && git submodule update --init --depth 1)
-make build-dir-fresh
-mk-build-deps -ir -t "apt-get -y -o Debug::NoLocking=1" proxmox-kernel-7.0.*/debian/control 2>/dev/null || \
-  mk-build-deps -ir -t "apt-get -y -o Debug::NoLocking=1" proxmox-kernel-$(make print-KERNEL_VER 2>/dev/null)/debian/control
-nohup make deb > build.log 2>&1 &        # ~50 минут
-# затем:
-dpkg -i proxmox-kernel-<ver>-z2p-pve_*.deb
-dpkg --purge proxmox-headers-<ver>-z2p-pve 2>/dev/null; dpkg --force-conflicts -i proxmox-headers-<ver>-z2p-pve_*.deb
-dpkg --configure -a                        # если симлинк build остался .dpkg-new
-reboot                                     # z2p снова дефолт
-# после загрузки: cd /root/cmpunlocker-0.5 && ./install.sh   (модули под новое имя ядра)
+# сабмодуля: `git submodule update` новый коммит не притянет (ловушка 9)
+git -C submodules/ubuntu-kernel fetch --depth 1 origin tag Proxmox-7.0-<дата>      # тег — из git ls-remote
+git -C submodules/ubuntu-kernel checkout --detach $(git ls-tree origin/master submodules/ubuntu-kernel | awk '{print $3}')
+git submodule update --init --depth 1 submodules/zfsonlinux
+(cd submodules/ubuntu-kernel && for p in ../../patches/kernel/990*.patch; do patch --dry-run --batch -p1 <"$p"; done)  # без FAILED
+make build-dir-fresh 2>&1 | tee $WORK/build-dir-fresh.log
+grep -E "FAILED|fuzz|\.rej" $WORK/build-dir-fresh.log                           # пусто
+grep -c "CMP 170HX" proxmox-kernel-7.0.14/ubuntu-kernel/drivers/pci/quirks.c    # 5
+mk-build-deps -ir -t "apt-get -y -o Debug::NoLocking=1" proxmox-kernel-7.0.*/debian/control
+nohup nice -n 15 make deb > $WORK/build.log 2>&1 &         # 30–50 минут; пакеты готовы с появлением *.changes
+dpkg -i proxmox-kernel-<новый>-z2p-pve_*.deb               # хук модулей запустится, но без headers не соберёт
+dpkg --purge proxmox-headers-<новый>-z2p-pve 2>/dev/null; dpkg --force-conflicts -i proxmox-headers-<новый>-z2p-pve_*.deb
+cmpunlocker-kernel-modules --kernel <новый>-z2p-pve && cmpunlocker-kernel-modules --check
+apt-get remove -y proxmox-kernel-7.0-build-deps && apt-get check           # иначе apt предложит снести z2p-headers
+mv /boot/.trial-hidden/vmlinuz-<новый>-pve /boot/ && update-grub            # сток обратно (2-я запись), z2p — первая
+# страховка первой загрузки (ловушка 11) и гейт
+install -m 0755 update/kernel-trial-guard /usr/local/sbin/ && install -m 0644 update/kernel-trial-guard.{service,timer} /etc/systemd/system/
+echo -e "NEW_KERNEL=<новый>-z2p-pve\nOLD_KERNEL=<старый>-z2p-pve\nSTOCK_KERNEL=<новый>-pve\nMARK=$WORK/kernel-confirmed" > /etc/kernel-trial-guard.env
+systemctl daemon-reload && systemctl enable kernel-trial-guard.timer       # только enable: стартует на следующей загрузке
+WORK=$WORK update/prereboot-gate.sh <новый>-z2p-pve <старый>-z2p-pve        # GATE: ALL PASS
+reboot
+# хост ответил по SSH на новом ядре:
+WORK=$WORK update/postboot-confirm.sh <новый>-z2p-pve                       # файл-подтверждение + отчёт
+nvidia-smi -i 0000:09:00.0 -pl 250                                           # лимит A100 не переживает ребут
+systemctl disable --now kernel-trial-guard.timer
 ```
 
 Быстрая проверка перед сборкой: `grep ^KVER= /root/cmpunlocker-0.5/driver/build.sh` — должно быть `KVER="$(uname -r)"` (без хардкодов!).
 
-### Ловушки, подтверждённые при обновлениях 2026-11-06 (28-z2p) и 2026-11-16 (29-z2p)
+### Ловушки, подтверждённые при обновлениях 2026-11-06 (28-z2p), 2026-11-16 (29-z2p) и 2026-11-29 (31-z2p)
 
 1. **Грязный Makefile**: после прошлой сборки `KREL_EXTRA=-z2p` висит в Makefile → `git checkout -- Makefile` ПЕРЕД `git checkout origin/master`, иначе checkout откажется.
 2. **mk-build-deps**: путь к control — `proxmox-kernel-7.0.14/debian/control` (каталог БЕЗ патчлевела версии; `proxmox-kernel-7.0.14.29/` не существует). Работает glob `proxmox-kernel-7.0.*/debian/control`.
-3. **lintian хвостит**: после записи нужных deb (kernel+headers готовы!) lintian проверяет 126-мегабайтный пакет ~20 мин (процесс R, не вис) — можно не ждать, пакеты уже на диске.
+3. **lintian хвостит**: после записи нужных deb (kernel+headers готовы!) lintian проверяет 126-мегабайтный пакет ~20 мин (процесс R, не вис) — можно не ждать, пакеты уже на диске. Признак готовности — `proxmox-kernel-7.0_<версия>_amd64.changes`.
 4. **Хук модулей НЕ срабатывает при `dpkg -i` ядра z2p** (headers ставятся позже с --force-conflicts) → модули MISSING. Перед ребутом ОБЯЗАТЕЛЬНО: `cmpunlocker-kernel-modules --kernel <новое-z2p-имя>` (~70 c, «ready for the next boot») и проверить `find /lib/modules/<имя>/updates -name nvidia.ko`.
-5. **⚠️ apt-get check = "Unmet dependencies" ПОСЛЕ установки z2p-headers с --force-conflicts** — это конфликт метапакета `proxmox-kernel-7.0-build-deps` с z2p-headers. **НИКОГДА не запускать слепо `apt --fix-broken install`** — он предложит REMOVE proxmox-headers-…-z2p (поломает будущие пересборки модулей). Лечение: `apt-get remove proxmox-kernel-7.0-build-deps` (метапакет, mk-build-deps пересоздаст при следующей сборке) → `apt-get check` чистый.
-6. **Сток-headers нового ядра из репо НЕ ставятся** (unmet с z2p-headers) → сток-ядро остаётся без NVIDIA-модулей (это лотерейное ядро, так и надо). Поэтому **НЕ сносить прошлый z2p-пакет** — он рабочий fallback в GRUB Advanced (28-z2p с модулями).
+5. **⚠️ apt-get check = "Unmet dependencies" ПОСЛЕ установки z2p-headers с --force-conflicts** — это конфликт метапакета `proxmox-kernel-7.0-build-deps` с z2p-headers (mk-build-deps добавляет ему Conflicts на пакеты, которые собирает этот источник). **НИКОГДА не запускать слепо `apt --fix-broken install`** — он предложит REMOVE proxmox-headers-…-z2p (поломает будущие пересборки модулей). Лечение: `apt-get remove proxmox-kernel-7.0-build-deps` (метапакет, mk-build-deps пересоздаст при следующей сборке) → `apt-get check` чистый.
+6. **Сток-headers нового релиза конфликтуют с z2p-headers того же релиза** → стоковые ставить *до* z2p-headers (так было 11-16 и 11-29), тогда и под сток-ядро есть модули. Порядок обратный — и сток-ядро останется без NVIDIA-модулей. **НЕ сносить прошлый z2p-пакет** — он рабочий fallback в GRUB Advanced (с модулями).
 7. **install.sh после загрузки НЕ нужен**, если модули собрал cmpunlocker-kernel-modules под новое ядро (юзерспейс не менялся). Он нужен только при смене версии драйвера — и тогда проверить cmp-pcie-gen2.conf (перезаписывает).
+8. **`cmpunlocker-kernel-modules --install-headers` не находил пакет headers** («no headers package found for …») — 11-16 и 11-29 оба раза ставили руками. Причина: `apt-cache policy | grep -q` под `pipefail` — grep выходит первым, apt-cache умирает от SIGPIPE (rc 141). Исправлено 2026-11-29 в `cmpunlocker-kernel-modules` из этого репо (сначала capture, потом `case`); на хосте та же версия.
+9. **Сабмодуля ядра не подтягивается штатно**: у `git.proxmox.com/git/mirror_ubuntu-kernels` нет HEAD (ветки `jammy/master`, `lunar/master`, теги `Proxmox-7.0-<дата>`), поэтому `git fetch origin` в pve-kernel кончается «couldn't find remote ref HEAD» (безвредно), а `git submodule update` новый коммит не приносит. Фетчить по тегу (см. выше). 9902 на новом исходнике ложится со сдвигом (контекст уезжает из-за серии патчей Proxmox) — это нормально, контролируется `patch --dry-run`.
+10. **Между dist-upgrade и установкой z2p первым в GRUB стоит сток-ядро** (у него выше релиз). В этом окне (~40 минут сборки) случайный ребут грузит лотерейное ядро. Прятать его надо переносом `vmlinuz` из `/boot` (в `/boot/.trial-hidden/`): `10_linux` включает в меню **любой** `/boot/vmlinuz-*`, переименование его не убирает (проверено 11-29).
+11. **Консоли у хоста нет** (видеокарты нет, GRUB без serial), а своё окружение GRUB на LVM не пишет (по проверке самого `00_header`), так что «грузить новое ядро один раз» через `grub-reboot` здесь не вариант. Поэтому guard: через 20 минут после загрузки пробного ядра без файла-подтверждения он возвращает предыдущее z2p ([update/](update/README.md)). Не покрывает зависание до systemd — тогда нужен физический доступ и видеокарта.
+12. **Первый старт vLLM при загрузке хоста обрывается** (`gen3-boot` перезапускает CT101) — в логе контейнера остаётся `Traceback` от прерванного `vllm serve`. Это не ошибка: второй старт чистый. Счётчик `tb` в tripwire.log после ребута хоста показывает +1 именно из-за него.
 
-Хронология обновлений: 11-06 → pve 9.2.26 + 28-z2p; 11-16 → pve 9.2.28 + 29-z2p (даунтайм vLLM ~4 мин, карты/BAR1/persistence — без замечаний).
+Хронология обновлений: 11-06 → pve 9.2.26 + 28-z2p; 11-16 → pve 9.2.28 + 29-z2p (даунтайм vLLM ~4 мин); 11-29 → pve 9.3.1 + 31-z2p (даунтайм vLLM 5 мин 54 с; ключевые строки драйвера за загрузку совпадают с 29-z2p один в один, SS0/SS1/LMR на всех трёх картах те же, matmul 209–216 TFLOPS = до).
 
 ## Известные ловушки
 
@@ -78,7 +116,7 @@ reboot                                     # z2p снова дефолт
 - Прерванный `dpkg -i` headers оставляет пакет «in a mess» и симлинк build.dpkg-new → `dpkg --purge` + повторная установка + `dpkg --configure -a`.
 - Python-heredoc на хосте — только с кавычками `<<'PYEOF'`, иначе `\n` в C-строках превращается в перевод строки.
 - SSH-BatchMode скрипты: `pkill -f <строка>` убивает собственную ssh-сессию, если строка есть в команде.
-- GRUB: править `GRUB_CMDLINE_LINUX_DEFAULT` только заменой всей строки (порядок слов меняется). Сейчас там: `quiet pci=realloc` (realloc нужен для раскладки BAR).
+- GRUB: править `GRUB_CMDLINE_LINUX_DEFAULT` только заменой всей строки (порядок слов меняется). Сейчас там: `quiet pci=realloc intel_iommu=on iommu=pt` (realloc нужен для раскладки BAR).
 
 ## P2P между картами — статус: НЕ РАБОТАЕТ на этом железе
 

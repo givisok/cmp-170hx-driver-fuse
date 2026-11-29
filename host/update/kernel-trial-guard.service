@@ -1,0 +1,9 @@
+[Unit]
+Description=Roll back to the previous z2p kernel if the trial kernel came up but was not confirmed
+Documentation=file:/var/log/kernel-trial-guard.log
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kernel-trial-guard
+TimeoutStartSec=300

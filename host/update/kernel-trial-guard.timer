@@ -1,0 +1,9 @@
+[Unit]
+Description=Run kernel-trial-guard once, 20 minutes after boot
+
+[Timer]
+OnBootSec=20min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

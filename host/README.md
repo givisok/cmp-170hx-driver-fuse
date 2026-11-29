@@ -16,6 +16,7 @@
 | `kernel-postinst/99-cmpunlocker-modules` | `/etc/kernel/postinst.d/` | При установке нового ядра (`*-pve`) hand-off'ит сборку модулей в `systemd-run`, чтобы dpkg не блокировался. |
 | `cmpunlocker-kernel-modules.md` | `/usr/share/doc/cmpunlocker-kernel-modules/README.md` | Документация к билдеру (писалась в эпоху 64 GiB/Gen2 — часть цифр устарела, механика та же). |
 | `systemd/gen2.service` | — (отключён) | Прежний ранний Gen2-ретрейн (`/usr/local/sbin/gen2-hammer`). Заменён `gen3.service`; оставлен для истории. |
+| `update/` | [`update/README.md`](update/README.md) | Набор для обновления хоста (проверен 2026-11-29): `prereboot-gate.sh` — гейт перед ребутом (модули cmpunlocker под новое ядро, initrd, GRUB, apt), `kernel-trial-guard` — возврат на предыдущий z2p, если пробное ядро поднялось, но подтвердить его никто не смог, `postboot-confirm.sh` / `postboot-check.sh` — отчёт после загрузки, `vllm-health.sh` — здоровье vLLM из CT 101. |
 | `HOST-README.md` | `/root/CMP170HX-README.md` | Эксплуатационная документация хоста: обновление Proxmox, ловушки, P2P, текущее состояние. |
 
 ## Как проходит загрузка

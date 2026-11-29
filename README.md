@@ -14,9 +14,9 @@ Patched NVIDIA driver and boot fixes for a rig of **3× NVIDIA CMP 170HX (GA100)
 OTP fuse burn: 80 GiB of HBM2e per card, 106–112 SM, PCIe Gen3 and full SM throughput — including one
 card that was burned/re-strapped as an **A100 PCIe 80GB**.
 
-Everything here runs on the Proxmox host right now (2026-11-28): nvidia-open **615.71.09** + modules
+Everything here runs on the Proxmox host right now (2026-11-29): nvidia-open **615.71.09** + modules
 from [amoghmunikote/cmpunlocker v0.5](https://github.com/amoghmunikote/cmpunlocker) with local patches,
-and a self-built kernel `7.0.14-29-z2p-pve`.
+and a self-built kernel `7.0.14-31-z2p-pve`.
 
 ## Result
 
@@ -94,7 +94,7 @@ Cards are looked up by device id, so they can sit in any slot.
 
 ```
 BIOS (Above 4G Decoding = Enabled)
- └─ kernel 7.0.14-29-z2p-pve
+ └─ kernel 7.0.14-31-z2p-pve
      ├─ quirk 9902: BAR1 of the CMP cards → 32 GB before bus numbering   (does not fire for the
      │                                                                     A100 card: the BIOS
      │                                                                     leaves its BAR0 unassigned)
