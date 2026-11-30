@@ -1,0 +1,14 @@
+[Unit]
+Description=Proxmox host update: packages, the -z2p kernel build, cmpunlocker modules, pre-reboot gate
+Documentation=file:///root/CMP170HX-README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+Environment=HOME=/root
+TimeoutStartSec=6h
+ExecStart=/usr/local/sbin/host-update run

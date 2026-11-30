@@ -16,7 +16,8 @@ card that was burned/re-strapped as an **A100 PCIe 80GB**.
 
 Everything here runs on the Proxmox host right now (2026-11-29): nvidia-open **615.71.09** + modules
 from [amoghmunikote/cmpunlocker v0.5](https://github.com/amoghmunikote/cmpunlocker) with local patches,
-and a self-built kernel `7.0.14-31-z2p-pve`.
+and a self-built kernel `7.0.14-31-z2p-pve` (rebuilt and installed automatically since
+2026-11-30 — `host/update/`).
 
 ## Result
 

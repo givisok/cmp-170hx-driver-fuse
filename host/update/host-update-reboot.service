@@ -1,0 +1,8 @@
+[Unit]
+Description=Reboot the host when host-update staged something (gate passed, box quiet)
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30min
+Environment=HOME=/root
+ExecStart=/usr/local/sbin/host-update reboot

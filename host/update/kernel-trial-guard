@@ -4,16 +4,17 @@
 # The box has no console (no VGA card), and GRUB's own 00_header declares the environment
 # block unwritable on LVM ("GRUB lacks write support for lvm"), so a one-shot "boot the new
 # kernel once" entry (grub-reboot / saved default) is not something to rely on here.
-# This guard covers the case "the new kernel came up, but nobody could reach the host":
-# if the trial kernel is running TIMER minutes after boot and the marker file is
-# absent, the trial kernel and the stock kernel of the same release are moved out
-# of /boot into HIDE (nothing deleted) so the previous z2p kernel becomes the
-# GRUB default again, and the host is rebooted. They have to leave /boot
-# entirely: 10_linux lists every /boot/vmlinuz-* whatever the suffix, so a mere
-# rename keeps the kernel in the menu (checked 2026-11-29).
+# This guard covers the case "the new kernel came up, but nobody confirmed it":
+# if the trial kernel is running TIMER minutes after boot and the marker file is absent,
+# the trial kernel and the stock kernel of the same release are moved out of /boot into
+# HIDE (nothing deleted) so the previous z2p kernel becomes the GRUB default again, and
+# the host is rebooted. They have to leave /boot entirely: 10_linux lists every
+# /boot/vmlinuz-* whatever the suffix, so a mere rename keeps the kernel in the menu
+# (checked 2026-11-29).
 #
 # Kernel names and the marker path come from /etc/kernel-trial-guard.env (see
-# host/update/README.md) or from the environment.
+# host/update/README.md) or from the environment. Normally the env file is written by
+# `host-update` and the marker by `host-update postboot`; by hand:
 #
 # Undo by hand (bring the kernels back into the menu):
 #   mv /boot/.trial-hidden/vmlinuz-* /boot/ && update-grub
@@ -21,17 +22,25 @@
 # Confirm a good boot with:  echo "$(uname -r) ok $(date -u +%FT%TZ)" > $MARK
 # then remove the guard:     systemctl disable --now kernel-trial-guard.timer
 #
-# A kernel that hangs before systemd is up cannot be handled from inside the
-# box at all; for that case the previous z2p kernel stays in the GRUB menu.
+# When the guard rolls back it also drops $STATE/trial-failed-<NEW> so that host-update
+# stops re-staging that kernel until somebody removes the flag.
+#
+# A kernel that hangs before systemd is up cannot be handled from inside the box at all;
+# for that case the previous z2p kernel stays in the GRUB menu.
+# HOST_UPDATE_BOOT / HOST_UPDATE_LIBMOD / HOST_UPDATE_ETC relocate the host paths for the
+# offline test harness.
 set -u
 
-[ -r /etc/kernel-trial-guard.env ] && . /etc/kernel-trial-guard.env
+BOOT=${HOST_UPDATE_BOOT:-/boot}
+LIBMOD=${HOST_UPDATE_LIBMOD:-/lib/modules}
+[ -r "${HOST_UPDATE_ETC:-/etc}/kernel-trial-guard.env" ] && . "${HOST_UPDATE_ETC:-/etc}/kernel-trial-guard.env"
 NEW=${NEW_KERNEL:?NEW_KERNEL (kernel on trial) not set - see /etc/kernel-trial-guard.env}
 OLD=${OLD_KERNEL:?OLD_KERNEL (kernel to fall back to) not set}     # must have its cmpunlocker modules
 STOCK=${STOCK_KERNEL:?STOCK_KERNEL (stock kernel of the trial release) not set}  # no BAR1 quirk: never a boot target
 MARK=${MARK:?MARK (confirm marker path) not set}
-LOG=/var/log/kernel-trial-guard.log
-HIDE=/boot/.trial-hidden
+STATE=${STATE:-}
+LOG=${HOST_UPDATE_GUARD_LOG:-/var/log/kernel-trial-guard.log}
+HIDE=$BOOT/.trial-hidden
 
 log() { echo "$(date -u +%FT%TZ) $*" >>"$LOG"; }
 
@@ -48,29 +57,31 @@ if [ -e "$MARK" ]; then
 fi
 
 # The previous z2p kernel must be complete, otherwise a rollback is pointless.
-for f in "/boot/vmlinuz-$OLD" "/boot/initrd.img-$OLD"; do
+for f in "$BOOT/vmlinuz-$OLD" "$BOOT/initrd.img-$OLD"; do
     [ -s "$f" ] || { log "guard: $f missing, NOT rolling back"; exit 1; }
 done
-[ -f "/lib/modules/$OLD/updates/cmpunlocker/nvidia.ko" ] \
+[ -f "$LIBMOD/$OLD/updates/cmpunlocker/nvidia.ko" ] \
     || { log "guard: no cmpunlocker nvidia.ko for $OLD, NOT rolling back"; exit 1; }
 
 log "guard: trial kernel not confirmed in time: taking $NEW and $STOCK out of the menu, back to $OLD"
+[ -n "$STATE" ] && [ -d "$STATE" ] && echo "$(date -u +%FT%TZ) rolled back by kernel-trial-guard" >"$STATE/trial-failed-$NEW"
 mkdir -p "$HIDE"
 for k in "$NEW" "$STOCK"; do
-    [ -e "/boot/vmlinuz-$k" ] && mv "/boot/vmlinuz-$k" "$HIDE/vmlinuz-$k"
+    [ -e "$BOOT/vmlinuz-$k" ] && mv "$BOOT/vmlinuz-$k" "$HIDE/vmlinuz-$k"
 done
 update-grub >>"$LOG" 2>&1
 
 # Only reboot when the first menu entry really is the old kernel, else this would loop.
-first=$(awk '/^menuentry .Proxmox VE GNU\/Linux. --class/,/^\}/' /boot/grub/grub.cfg | grep -m1 -o 'vmlinuz-[^ ]*')
+first=$(awk '/^menuentry .Proxmox VE GNU\/Linux. --class/,/^\}/ { if (match($0, /vmlinuz-[^ ]*/)) { print substr($0, RSTART, RLENGTH); exit } }' "$BOOT/grub/grub.cfg")
 if [ "$first" = "vmlinuz-$OLD" ]; then
     log "guard: GRUB default is now $first, rebooting"
     systemctl reboot
 else
     log "guard: ERROR: GRUB default is '$first', not $OLD - restoring the trial kernel, not rebooting"
     for k in "$NEW" "$STOCK"; do
-        [ -e "$HIDE/vmlinuz-$k" ] && mv "$HIDE/vmlinuz-$k" "/boot/vmlinuz-$k"
+        [ -e "$HIDE/vmlinuz-$k" ] && mv "$HIDE/vmlinuz-$k" "$BOOT/vmlinuz-$k"
     done
     update-grub >>"$LOG" 2>&1
+    [ -z "$STATE" ] || rm -f "$STATE/trial-failed-$NEW"
     exit 1
 fi

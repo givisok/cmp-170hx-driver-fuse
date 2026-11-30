@@ -1,0 +1,5 @@
+// host-update: after any apt/dpkg run - the GUI's "Upgrade" button, apt on the command line -
+// hand over to the update engine. It hides a newly installed stock kernel from GRUB right away,
+// then builds its -z2p twin and the cmpunlocker modules and runs the pre-reboot gate.
+// Silent when there is nothing to do; does nothing while an engine run is active.
+DPkg::Post-Invoke { "/usr/local/sbin/host-update apt-hook || true"; };

@@ -1,0 +1,910 @@
+#!/bin/bash
+# host-update - keeps this Proxmox host current without an operator.
+#
+# Why it exists: the kernel here is self-built (-z2p = pve-kernel + patches 9901/9902 +
+# KREL_EXTRA=-z2p). A plain `apt dist-upgrade`, the GUI's Upgrade button included, installs
+# the stock kernel, which then sorts first in GRUB and has no BAR1 quirk. This engine does
+# what an operator did by hand on 2026-11-06, 11-16 and 11-29, idempotently, and reports by
+# mail. It is wired up as host-update.timer (nightly) and an apt hook (after any apt run).
+#
+#   host-update status                  what is installed, staged, pending; last run
+#   host-update run [options]           packages -> if a stock kernel has no ready -z2p twin:
+#                                       hide it from GRUB, build the twin, cmpunlocker modules
+#                                       under both, pre-reboot gate, arm kernel-trial-guard
+#                                       -> reboot as REBOOT says. Options:
+#                                         --after-apt       skip apt: the caller's apt run is
+#                                                           what triggered us
+#                                         --no-packages     skip apt
+#                                         --no-reboot       stage only
+#                                         --dry-run         change nothing (no mail either)
+#                                         --no-mail
+#                                         --use-built-debs DIR   install already built
+#                                                           packages instead of building
+#                                         --force-kernel REL     (re)do release REL even if
+#                                                           its twin is ready or failed before
+#                                         --build-only        with --force-kernel: fetch, patch-check
+#                                                           and build the packages, install nothing
+#                                                           (a rehearsal of the real build path)
+#   host-update reboot [--dry-run]      the window job: reboot if something is staged, the
+#                                       gate passes again and the box is quiet
+#   host-update postboot [--dry-run]    after every boot: A100 power limit; confirm a trial
+#                                       kernel (marker for the guard) or let the guard roll back
+#   host-update apt-hook                entry for /etc/apt/apt.conf.d/99-host-update
+#   host-update notify-test             send a test mail
+#   host-update motd                    one or two lines for the login banner (/etc/update-motd.d)
+#
+# Settings live in /etc/host-update.conf (shell syntax), defaults below.
+#
+# Safety: the running kernel is never touched. A kernel becomes the GRUB default only after
+# its modules are built and the gate passed; the stock kernel of a release stays out of the
+# menu until its -z2p twin is ready; any failure leaves the previous z2p kernel as the
+# default and sends a mail. A trial kernel that comes up but is not confirmed by `postboot`
+# within TRIAL_CONFIRM_MIN minutes is rolled back by kernel-trial-guard and not tried again
+# until /var/lib/host-update/trial-failed-<kver> is removed.
+#
+# HOST_UPDATE_* variables relocate host paths for the offline test harness.
+set -uo pipefail
+
+CONF=${HOST_UPDATE_CONF:-/etc/host-update.conf}
+[ -r "$CONF" ] && . "$CONF"
+
+# ---- settings (override them in the config) ----------------------------------------------------
+REBOOT=${REBOOT:-auto}                       # auto: reboot inside the window; manual: only stage
+WINDOW_START=${WINDOW_START:-04:00}          # local time, HH:MM
+WINDOW_END=${WINDOW_END:-08:00}
+QUIET_MINUTES=${QUIET_MINUTES:-15}           # no model requests for this long before a reboot
+APT_WAIT_TRIES=${APT_WAIT_TRIES:-120}         # started by the apt hook: wait up to so many x 5 s for apt to finish
+QUIET_RETRY_MIN=${QUIET_RETRY_MIN:-30}       # busy: look again after this many minutes
+TRIAL_CONFIRM_MIN=${TRIAL_CONFIRM_MIN:-16}   # postboot has this long after boot; the guard fires at 20
+A100_BDF=${A100_BDF:-0000:09:00.0}
+A100_POWER_W=${A100_POWER_W:-250}
+MAIL_TO=${MAIL_TO:-root}
+MAIL_ON=${MAIL_ON:-1}
+BUILD_NICE=${BUILD_NICE:-15}
+BUILD_TIMEOUT_MIN=${BUILD_TIMEOUT_MIN:-180}
+KEEP_RUNS=${KEEP_RUNS:-12}
+MIN_FREE_MB=${MIN_FREE_MB:-15000}
+FORCE_MODULES=${HOST_UPDATE_FORCE_MODULES:-0}  # 1: rebuild cmpunlocker modules even where they exist
+
+# ---- paths --------------------------------------------------------------------------------------
+BOOT=${HOST_UPDATE_BOOT:-/boot}
+LIBMOD=${HOST_UPDATE_LIBMOD:-/lib/modules}
+ETC=${HOST_UPDATE_ETC:-/etc}
+SYSFS=${HOST_UPDATE_SYSFS:-/sys}
+PROC=${HOST_UPDATE_PROC:-/proc}
+STATE=${HOST_UPDATE_STATE:-/var/lib/host-update}
+KSRC=${HOST_UPDATE_KSRC:-/root/kernel-p2p/pve-kernel}
+GATE=${HOST_UPDATE_GATE:-/usr/local/sbin/prereboot-gate.sh}
+BUILDER=${HOST_UPDATE_BUILDER:-/usr/local/sbin/cmpunlocker-kernel-modules}
+LOCK=${HOST_UPDATE_LOCK:-/run/host-update.lock}
+DPKG_LOCK=${HOST_UPDATE_DPKG_LOCK:-/var/lib/dpkg/lock-frontend}
+MAILER=${HOST_UPDATE_MAILER:-/usr/sbin/sendmail}
+SELF=$(readlink -f "$0")
+GUARD_ENV=$ETC/kernel-trial-guard.env
+GUARD_TIMER=kernel-trial-guard.timer
+REBOOT_TIMER=host-update-reboot.timer
+HIDE=$BOOT/.trial-hidden
+PENDING=$STATE/reboot-pending
+CT=101
+LIBS_NEEDING_REBOOT="libc6 libc-bin libssl3t64 openssl openssl-provider-legacy systemd libsystemd-shared libsystemd0 udev libudev1 dbus libdbus-1-3 intel-microcode pve-firmware"
+
+DRY=0
+NO_REBOOT=0
+USE_BUILT_DEBS=""
+NEW_WORK=0            # 1 when this run installed or staged something: only then it reports
+BUILD_ONLY=0
+RUN=""
+RUNLOG=/dev/null
+GRUB_DIRTY=0
+BUILD_PG=0
+BUILD_T0=0
+QUIET_WHY=""
+NOTES=$(mktemp 2>/dev/null) || NOTES=/dev/null
+
+usage() { sed -n '/^# host-update /,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$RUNLOG" 2>/dev/null; }
+note() { printf '%s\n' "$*" >>"$NOTES"; }
+run_cmd() {   # state-changing commands go through here: --dry-run only prints them
+    if [ "$DRY" = 1 ]; then log "DRY: $*"; return 0; fi
+    "$@"
+}
+fail() { log "FAILED: $*"; note "ОШИБКА: $*"; exit 1; }
+root_or_test() { [ "${HOST_UPDATE_NO_ROOT_CHECK:-0}" = 1 ] || [ "$(id -u)" = 0 ] || fail "must run as root"; }
+minutes() { printf '%s' "$1" | awk -F: '{print $1 * 60 + $2}'; }   # HH:MM -> minutes since midnight
+
+# ---- kernels ------------------------------------------------------------------------------------
+pkg_installed() { [ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" = "install ok installed" ]; }
+visible() { [ -s "$BOOT/vmlinuz-$1" ]; }
+hidden()  { [ -s "$HIDE/vmlinuz-$1" ]; }
+
+stock_kernels() {      # installed stock kernels, oldest first
+    local k
+    ls -1 "$LIBMOD" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve$' | while read -r k; do
+        pkg_installed "proxmox-kernel-$k-signed" || pkg_installed "proxmox-kernel-$k" || continue
+        echo "$k"
+    done | sort -V
+}
+z2p_kernels() {         # installed -z2p kernels, oldest first
+    local k
+    ls -1 "$LIBMOD" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-z2p-pve$' | while read -r k; do
+        pkg_installed "proxmox-kernel-$k" || continue
+        echo "$k"
+    done | sort -V
+}
+MODULES="nvidia nvidia-uvm nvidia-modeset nvidia-drm nvidia-peermem cmp_no_bus_reset"
+modules_ok() {          # every patched module of kernel $1 is in place, built for exactly that kernel
+    local k=$1 m md="$LIBMOD/$1/updates/cmpunlocker"
+    [ -f "$md/nvidia.ko" ] && [ "$(modinfo -F vermagic "$md/nvidia.ko" 2>/dev/null | awk '{print $1}')" = "$k" ] || return 1
+    for m in $MODULES; do [ -f "$md/$m.ko" ] || return 1; done
+}
+kernel_ready() {        # a -z2p kernel that may be made the GRUB default
+    local k=$1 md="$LIBMOD/$1/updates/cmpunlocker"
+    pkg_installed "proxmox-kernel-$k" && visible "$k" && [ -s "$BOOT/initrd.img-$k" ] \
+    && modules_ok "$k" \
+    && [ "$(modinfo -F vermagic "$md/nvidia.ko" 2>/dev/null | awk '{print $1}')" = "$k" ] \
+    && [ "$(modinfo -k "$k" -n nvidia 2>/dev/null)" = "$md/nvidia.ko" ] \
+    && has_param "$k" cmp_a100_ss \
+    && ! [ -e "$STATE/trial-failed-$k" ]
+}
+has_param() {            # no "modinfo | grep -q" here: under pipefail a SIGPIPE'd modinfo fails the test
+    local p
+    p=$(modinfo -k "$1" -p nvidia 2>/dev/null) || return 1
+    [[ $p == *"$2:"* ]]
+}
+newest_ready_z2p() {
+    local k
+    z2p_kernels | while read -r k; do kernel_ready "$k" && echo "$k"; done | sort -V | tail -1
+}
+hide_kernel() {
+    local k=$1
+    visible "$k" || return 0
+    # the running kernel booted this box: it is never taken out of the menu by this engine
+    if [ "$k" = "$(uname -r)" ]; then log "not hiding $k: it is the running kernel"; return 0; fi
+    run_cmd mkdir -p "$HIDE"
+    run_cmd mv "$BOOT/vmlinuz-$k" "$HIDE/vmlinuz-$k" || fail "cannot take $k out of the menu"
+    GRUB_DIRTY=1
+    note "скрыто из меню GRUB: $k"
+}
+unhide_kernel() {
+    local k=$1
+    hidden "$k" || return 0
+    run_cmd mv "$HIDE/vmlinuz-$k" "$BOOT/vmlinuz-$k" || fail "cannot bring $k back into the menu"
+    GRUB_DIRTY=1
+    note "возвращено в меню GRUB: $k"
+}
+needs_twin() {             # stock kernel $1 has no ready -z2p twin and would boot before every ready one
+    local s=$1 best
+    kernel_ready "${s/-pve/-z2p-pve}" && return 1
+    best=$(newest_ready_z2p)
+    [ -z "$best" ] && return 0
+    [ "$(printf '%s\n%s\n' "$s" "$best" | sort -V | tail -1)" = "$s" ]
+}
+hide_unprepared_stock() {   # such a kernel must not be the GRUB default: out of the menu until its twin is ready.
+    local s                 # Older stock kernels (below every ready z2p in the menu) are left alone.
+    for s in $(stock_kernels); do needs_twin "$s" && hide_kernel "$s"; done
+}
+grub_default() {         # the kernel of the first menu entry
+    awk '/^menuentry .Proxmox VE GNU\/Linux. --class/,/^\}/ { if (match($0, /vmlinuz-[^ ]*/)) { print substr($0, RSTART + 8, RLENGTH - 8); exit } }' \
+        "$BOOT/grub/grub.cfg" 2>/dev/null
+}
+update_grub_if_dirty() {
+    [ "$GRUB_DIRTY" = 1 ] || return 0
+    run_cmd update-grub >"$RUN/grub.log" 2>&1 || fail "update-grub failed (see $RUN/grub.log)"
+    GRUB_DIRTY=0
+    log "GRUB default is now: $(grub_default)"
+}
+stage_reboot() {
+    grep -qxF "$*" "$PENDING" 2>/dev/null && return 0
+    [ "$DRY" = 1 ] || { mkdir -p "$STATE" && printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$PENDING"; }
+    log "reboot staged: $*"
+}
+above_best() {             # kernel $1 sorts above the newest ready -z2p kernel, i.e. it would boot first
+    local best
+    best=$(newest_ready_z2p)
+    [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$1" "$best" | sort -V | tail -1)" = "$1" ]
+}
+safety_net() {             # after a failure: whatever happens, GRUB must boot a complete -z2p kernel
+    local k d
+    log "safety net: making sure GRUB boots a complete -z2p kernel"
+    for k in $(z2p_kernels); do
+        kernel_ready "$k" && continue
+        above_best "$k" || continue        # below the newest ready kernel in the menu: not our business
+        hide_kernel "$k"
+    done
+    hide_unprepared_stock
+    update_grub_if_dirty
+    d=$(grub_default)
+    if kernel_ready "$d"; then log "safety net: GRUB default is $d - safe"
+    else log "safety net: WARNING: GRUB default '${d:-none}' is not a verified kernel"; fi
+    bootable || { log "safety net: no kernel left in the menu - bringing the running kernel back"; unhide_kernel "$(uname -r)"; update_grub_if_dirty; }
+    if bootable; then log "safety net: $(ls -1 "$BOOT"/vmlinuz-* 2>/dev/null | wc -l) kernel(s) in the menu, default $(grub_default)"
+    else log "safety net: CRITICAL: no kernel in $BOOT"; note "КРИТИЧНО: в $BOOT не осталось ни одного ядра - проверьте GRUB"; fi
+    run_cmd "$SYSTEMCTL" disable "$GUARD_TIMER" >/dev/null 2>&1
+    rm -f "$PENDING"
+}
+bootable() { [ -n "$(grub_default)" ] && [ -s "$BOOT/vmlinuz-$(grub_default)" ]; }
+in_window() {
+    local m
+    m=$(now_minutes)
+    [ "$m" -ge "$(minutes "$WINDOW_START")" ] && [ "$m" -lt "$(minutes "$WINDOW_END")" ]
+}
+now_minutes() { echo $((10#$(date +%H) * 60 + 10#$(date +%M))); }
+SYSTEMCTL=${HOST_UPDATE_SYSTEMCTL:-systemctl}
+
+# ---- mail ---------------------------------------------------------------------------------------
+mail_subj() {
+    python3 -c 'import sys, email.header; print(email.header.Header(sys.argv[1], "utf-8").encode())' "$1" 2>/dev/null || echo "$1"
+}
+send_mail() {              # $1 subject, $2 body
+    mkdir -p "$STATE"
+    { printf 'To: %s\nSubject: %s\nMIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\nAuto-Submitted: auto-generated\n\n' \
+              "$MAIL_TO" "$(mail_subj "$1")"
+      printf '%s\n' "$2"; } | run_cmd "$MAILER" -oi -t >>"$STATE/mail.log" 2>&1 \
+        || log "WARN: the mail could not be handed to $MAILER"
+}
+report() {                 # $1 = exit code of this run, $2 = subject when all went well
+    local rc=$1 ok_subj=${2:-"[pve] host-update: обновлено"} body key last=""
+    [ -n "$RUN" ] || return 0
+    mkdir -p "$STATE"
+    printf '%s | %s | rc=%s | %s\n' "$(date '+%F %T')" "$(basename "$RUN")" "$rc" "$(tr '\n' ';' <"$NOTES" | cut -c1-500)" >>"$STATE/last-runs.log"
+    { echo "rc=$rc"; cat "$NOTES"; } >"$STATE/last-run"
+    [ "$MAIL_ON" = 1 ] || return 0
+    body="$(cat "$NOTES")
+
+GRUB default: $(grub_default)
+running kernel: $(uname -r)
+log: $RUN"
+    if [ "$rc" != 0 ]; then
+        key=$(grep 'ОШИБКА' "$NOTES" | head -1 | md5sum | cut -c1-12)
+        last=$(sed -n 's/^key=//p' "$STATE/last-failure" 2>/dev/null)
+        if [ "$key" = "$last" ] && [ -n "$(find "$STATE/last-failure" -mtime -3 2>/dev/null)" ]; then
+            log "the same failure as last time - mail suppressed for 3 days"
+            return 0
+        fi
+        printf 'key=%s\n' "$key" >"$STATE/last-failure"
+        send_mail "[pve] host-update: нужна помощь" "$body"
+    elif [ -s "$NOTES" ]; then
+        rm -f "$STATE/last-failure"
+        send_mail "$ok_subj" "$body"
+    fi
+}
+prune() {
+    local d
+    [ -d "$STATE/runs" ] || return 0
+    ls -1dt "$STATE/runs"/* 2>/dev/null | tail -n +"$((KEEP_RUNS + 1))" | while read -r d; do rm -rf "$d"; done
+}
+finish() {
+    local rc=$?
+    trap - EXIT
+    [ "$BUILD_PG" = 0 ] || kill -- "-$BUILD_PG" 2>/dev/null
+    if [ "$rc" = 143 ] || [ "$rc" = 130 ]; then      # stopped (SIGTERM) or interrupted: no safety net, no mail
+        log "run stopped (rc=$rc)"
+        rm -f "$NOTES"
+        exit "$rc"
+    fi
+    if [ "$rc" != 0 ] && [ "$DRY" != 1 ]; then safety_net; fi
+    [ -z "$RUN" ] || printf '%s end rc=%s\n' "$(date '+%F %T')" "$rc" >>"$RUNLOG"
+    report "$rc"
+    prune
+    [ "$NOTES" = /dev/null ] || rm -f "$NOTES"
+    exit "$rc"
+}
+
+apt_busy() {               # some process has the dpkg lock file open. apt locks it with fcntl, which
+    fuser -s "$DPKG_LOCK" >/dev/null 2>&1   # flock(1) cannot see - so ask who has it open, take nothing
+}
+wait_for_apt() {           # the apt hook starts us while the apt run that triggered us is still going
+    local i=0
+    [ -e "$DPKG_LOCK" ] && command -v fuser >/dev/null 2>&1 || return 0
+    apt_busy || return 0
+    log "apt/dpkg is busy (the run that triggered this one) - waiting"
+    while apt_busy; do
+        i=$((i + 1))
+        [ "$i" -le "$APT_WAIT_TRIES" ] || fail "apt/dpkg is still busy after $((APT_WAIT_TRIES * 5 / 60)) min"
+        sleep 5
+    done
+    log "apt/dpkg is free again"
+}
+
+# ---- run: packages ------------------------------------------------------------------------------
+apt_env() { DEBIAN_FRONTEND=noninteractive; export DEBIAN_FRONTEND; }
+APT_OPTS=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
+preflight() {
+    [ -d "$BOOT" ] && [ -d "$LIBMOD" ] || fail "no $BOOT or $LIBMOD"
+    [ -d "$KSRC" ] || log "WARN: kernel sources are not at $KSRC - a kernel update would fail"
+    [ -x "$GATE" ] || fail "pre-reboot gate not found at $GATE"
+    [ -x "$BUILDER" ] || log "WARN: $BUILDER not found - a kernel update would fail"
+    [ -s "$RUN/dpkg-audit.txt" ] && fail "dpkg --audit is not empty (see $RUN/dpkg-audit.txt)"
+    apt-get check >>"$RUN/preflight.log" 2>&1 || fail "apt-get check is not clean"
+    if [ "$(df --output=avail -m "$BOOT" | tail -1)" -lt "$MIN_FREE_MB" ]; then
+        fail "less than $MIN_FREE_MB MB free on $BOOT - a kernel build needs the room"
+    fi
+}
+
+step_packages() {
+    local n_up changed lib
+    log "packages: apt-get update"
+    apt_env
+    apt-get update >"$RUN/apt-update.log" 2>&1 || fail "apt-get update failed (see $RUN/apt-update.log)"
+    apt-get -s "${APT_OPTS[@]:1}" dist-upgrade >"$RUN/apt-sim.txt" 2>&1 || fail "apt simulation failed (see $RUN/apt-sim.txt)"
+    if grep -q '^Remv' "$RUN/apt-sim.txt"; then
+        fail "apt wants to REMOVE packages - not unattended: $(grep '^Remv' "$RUN/apt-sim.txt" | awk '{print $2}' | tr '\n' ' ')"
+    fi
+    n_up=$(grep -c '^Inst' "$RUN/apt-sim.txt" || true)
+    if [ "$n_up" = 0 ]; then log "packages: nothing to upgrade"; return 0; fi
+    if [ "$DRY" = 1 ]; then
+        log "DRY: would upgrade $n_up packages: $(grep '^Inst' "$RUN/apt-sim.txt" | awk '{print $2}' | tr '\n' ' ' | cut -c1-400)"
+        return 0
+    fi
+    dpkg-query -W -f='${Package} ${Version}\n' >"$RUN/dpkg.before" 2>/dev/null
+    log "packages: upgrading $n_up"
+    apt-get "${APT_OPTS[@]}" dist-upgrade >"$RUN/apt-upgrade.log" 2>&1 || fail "apt dist-upgrade failed (see $RUN/apt-upgrade.log)"
+    dpkg-query -W -f='${Package} ${Version}\n' >"$RUN/dpkg.after" 2>/dev/null
+    changed=$(diff "$RUN/dpkg.before" "$RUN/dpkg.after" | awk '/^> /{print $2}' | grep -v -E '^proxmox-(headers|kernel)' | tr '\n' ' ')
+    if [ -n "$changed" ]; then NEW_WORK=1; note "пакеты: обновлено $(echo "$changed" | wc -w): $(echo "$changed" | cut -c1-600)"; fi
+    for lib in $LIBS_NEEDING_REBOOT; do
+        case " $changed " in *" $lib "*) stage_reboot "packages: $lib"; break ;; esac
+    done
+    apt-get check >>"$RUN/apt-upgrade.log" 2>&1 || fail "apt-get check is not clean after the upgrade"
+}
+
+# ---- run: kernel --------------------------------------------------------------------------------
+makefile_release() {      # version a pve-kernel commit's Makefile builds, e.g. 7.0.14-31
+    git show "$1:Makefile" 2>/dev/null | awk -F= '/^KERNEL_MAJ=/{maj=$2} /^KERNEL_MIN=/{min=$2} /^KERNEL_PATCHLEVEL=/{p=$2} /^KREL=/{rel=$2} \
+        END{if (maj != "" && rel != "") print maj "." min "." p "-" rel}'
+}
+release_commit() {        # newest commit on origin/master that builds release $1
+    local want=$1 c v bump=""
+    for c in $(git log origin/master --format=%H -n 400 -- Makefile); do
+        v=$(makefile_release "$c") || continue
+        [ "$v" = "$want" ] && { bump=$c; break; }
+        if [ "$(printf '%s\n%s\n' "$v" "$want" | sort -V | head -1)" = "$v" ]; then break; fi   # older than wanted
+    done
+    [ -n "$bump" ] || return 1
+    for c in $(git log origin/master --format=%H "$bump~1..origin/master"); do
+        v=$(makefile_release "$c") || continue
+        [ "$v" = "$want" ] && { echo "$c"; return 0; }
+    done
+    echo "$bump"
+}
+
+prepare_sources() {
+    local n=$1 sub=submodules/ubuntu-kernel want tag p commit
+    cd "$KSRC" || fail "kernel sources not found at $KSRC"
+    for p in patches/kernel/9901-*.patch patches/kernel/9902-*.patch; do
+        [ -s "$p" ] || fail "kernel patch missing: $KSRC/$p"
+    done
+    log "kernel $n: fetching pve-kernel"
+    git checkout -- Makefile 2>>"$RUN/git.log"
+    timeout 300 git fetch --no-recurse-submodules origin >>"$RUN/git.log" 2>&1 || fail "git fetch of pve-kernel failed (see $RUN/git.log)"
+    commit=$(release_commit "$n") || fail "pve-kernel origin/master has no commit for release $n yet"
+    git checkout -q "$commit" || fail "git checkout $commit failed"
+    sed -i 's/^KREL_EXTRA=.*/KREL_EXTRA=-z2p/' Makefile
+    [ "$(grep -E '^KREL_EXTRA=' Makefile)" = "KREL_EXTRA=-z2p" ] || fail "could not set KREL_EXTRA=-z2p"
+    log "kernel $n: pve-kernel $(git log -1 --format='%h %s' | cut -c1-90)"
+    want=$(git ls-tree HEAD submodules/ubuntu-kernel | awk '{print $3}')
+    [ -n "$want" ] || fail "cannot read the ubuntu-kernel commit of $commit"
+    if ! git -C "$sub" cat-file -e "$want^{commit}" 2>/dev/null; then
+        log "kernel $n: fetching the kernel source commit $want"
+        if ! timeout 1200 git -C "$sub" fetch --depth 1 origin "$want" >>"$RUN/git.log" 2>&1; then
+            # the mirror has no HEAD and plain fetches fail on it; the release commit carries a tag
+            tag=$(git -C "$sub" ls-remote --tags origin 2>/dev/null | awk -v w="$want" '$1==w {sub("^refs/tags/", "", $2); print $2; exit}')
+            [ -z "$tag" ] || timeout 1800 git -C "$sub" fetch --depth 1 origin "refs/tags/$tag:refs/tags/$tag" >>"$RUN/git.log" 2>&1
+        fi
+        git -C "$sub" cat-file -e "$want^{commit}" 2>/dev/null || fail "cannot fetch the kernel source commit $want (see $RUN/git.log)"
+    fi
+    git -C "$sub" checkout -q --detach "$want" || fail "cannot check out the kernel source $want"
+    timeout 600 git submodule update --init --depth 1 submodules/zfsonlinux >>"$RUN/git.log" 2>&1 || fail "cannot update the zfsonlinux submodule"
+    for p in patches/kernel/990*.patch; do
+        ( cd "$sub" && patch --dry-run --batch -p1 ) <"$p" >"$RUN/patch-dryrun-$(basename "$p").log" 2>&1 \
+            || fail "kernel patch $(basename "$p") does not apply to the $n sources - it needs a rebase"
+        ! grep -q -i -E 'FAILED|fuzz|reject' "$RUN/patch-dryrun-$(basename "$p").log" \
+            || fail "kernel patch $(basename "$p") applies only with fuzz to the $n sources - it needs a rebase"
+    done
+    mkdir -p "$STATE/debs"      # make clean below removes the previous -z2p packages: keep a copy
+    cp -p proxmox-kernel-*-z2p-pve_*.deb proxmox-headers-*-z2p-pve_*.deb "$STATE/debs/" 2>/dev/null
+    log "kernel $n: preparing the build tree"
+    nice -n "$BUILD_NICE" make build-dir-fresh >"$RUN/build-dir-fresh.log" 2>&1 || fail "make build-dir-fresh failed (see $RUN/build-dir-fresh.log)"
+    ! grep -q -E 'FAILED|\.rej|Patch failed|malformed' "$RUN/build-dir-fresh.log" || fail "a patch failed while preparing the build tree"
+    local tree="proxmox-kernel-$(echo "$n" | cut -d. -f1-3)/ubuntu-kernel"
+    [ "$(grep -c 'CMP 170HX' "$tree/drivers/pci/quirks.c" 2>/dev/null)" -ge 5 ] && grep -q 'size += ALIGN(r_size, align)' "$tree/drivers/pci/setup-bus.c" \
+        || fail "the local PCI patches are not in the prepared tree $tree"
+}
+
+build_debs() {
+    local n=$1 majmin ver3 changes i=0
+    majmin=$(echo "$n" | cut -d. -f1,2)
+    ver3=$(echo "$n" | cut -d. -f1-3)
+    changes="proxmox-kernel-${majmin}_${n}_amd64.changes"
+    cd "$KSRC" || fail "kernel sources not found at $KSRC"
+    apt_env
+    mk-build-deps -ir -t "apt-get -y -o Debug::NoLocking=1" "proxmox-kernel-$ver3/debian/control" >>"$RUN/build.log" 2>&1 \
+        || fail "mk-build-deps failed (see $RUN/build.log)"
+    [ ! -e "$changes" ] || fail "$changes exists before the build - stale files in $KSRC"
+    log "kernel $n: make deb (30-50 min, nice $BUILD_NICE)"
+    setsid nice -n "$BUILD_NICE" make deb >"$RUN/make-deb.log" 2>&1 </dev/null &
+    BUILD_PG=$!
+    while [ ! -s "$changes" ]; do
+        kill -0 "$BUILD_PG" 2>/dev/null || break
+        i=$((i + 1))
+        [ "$i" -le $((BUILD_TIMEOUT_MIN * 2)) ] || break
+        sleep 30
+    done
+    if [ ! -s "$changes" ]; then
+        log "kernel $n: the build ended without $changes. Tail of the build log:"
+        tail -n 12 "$RUN/make-deb.log" 2>/dev/null | cut -c1-200 | while read -r l; do log "    $l"; done
+        fail "the kernel build did not produce $changes (see $RUN/make-deb.log)"
+    fi
+    sleep 10
+    kill -- "-$BUILD_PG" 2>/dev/null      # the packages are complete; lintian's 20-minute tail is not needed
+    BUILD_PG=0
+    log "kernel $n: packages ready ($(( ($(date +%s) - BUILD_T0) / 60 )) min)"
+}
+
+install_debs() {
+    local kver=$1 n=$2 dir=$3 kdeb hdeb
+    kdeb="$dir/proxmox-kernel-${kver}_${n}_amd64.deb"
+    hdeb="$dir/proxmox-headers-${kver}_${n}_amd64.deb"
+    [ -s "$kdeb" ] && [ -s "$hdeb" ] || fail "built packages not found in $dir"
+    [ "$(dpkg-deb -f "$kdeb" Package 2>/dev/null)" = "proxmox-kernel-$kver" ] || fail "$kdeb is not the kernel package of $kver"
+    if pkg_installed "proxmox-kernel-$kver" && [ -d "$LIBMOD/$kver/updates/cmpunlocker" ]; then
+        rm -rf "$RUN/modules-backup"
+        cp -a "$LIBMOD/$kver/updates/cmpunlocker" "$RUN/modules-backup"
+    fi
+    log "kernel $n: installing the packages"
+    apt_env
+    dpkg -i "$kdeb" >>"$RUN/install.log" 2>&1 || fail "dpkg -i of the kernel package failed (see $RUN/install.log)"
+    # dpkg's hooks already ran update-grub: keep the not yet verified kernel out of the menu
+    # until it is complete (the running kernel is proven, it stays where it is)
+    if [ "$kver" != "$(uname -r)" ]; then hide_kernel "$kver"; fi
+    update_grub_if_dirty
+    dpkg --purge "proxmox-headers-$kver" >>"$RUN/install.log" 2>&1
+    dpkg --force-conflicts -i "$hdeb" >>"$RUN/install.log" 2>&1 || fail "dpkg -i of the headers package failed (see $RUN/install.log)"
+    dpkg --configure -a >>"$RUN/install.log" 2>&1
+    [ -e "$LIBMOD/$kver/build" ] || fail "no $LIBMOD/$kver/build after installing the headers"
+    grep -q "quirk_nvidia_cmp170hx_bar1" "$BOOT/System.map-$kver" 2>/dev/null || fail "the BAR1 quirk is not compiled into $kver"
+}
+
+modules_ok() {
+    local k=$1 md="$LIBMOD/$1/updates/cmpunlocker"
+    [ -f "$md/nvidia.ko" ] && [ "$(modinfo -F vermagic "$md/nvidia.ko" 2>/dev/null | awk '{print $1}')" = "$k" ]
+}
+
+build_and_install() {
+    local n=$1 kver="$1-z2p-pve" stock="$1-pve" t0 force=() tries
+    t0=$(date +%s)
+    BUILD_T0=$t0
+    log "kernel $n: building and installing $kver"
+    if [ "$DRY" = 1 ]; then log "DRY: would hide the stock kernel, build and install $kver and its cmpunlocker modules"; return 0; fi
+    # the stock kernel gets a driver too: it stays in the menu as a fallback
+    if ! "$BUILDER" --kernel "$stock" --install-headers >>"$RUN/builder.log" 2>&1; then
+        log "WARN: cmpunlocker modules for the stock $stock were not built - that fallback kernel would come up without a driver (see $RUN/builder.log)"
+    fi
+    [ -n "$USE_BUILT_DEBS" ] || prepare_sources "$n"
+    [ -n "$USE_BUILT_DEBS" ] || build_debs "$n"
+    if [ -z "$USE_BUILT_DEBS" ]; then
+        # the build-deps metapackage conflicts with the z2p headers (apt would offer to remove them):
+        # it must be gone before anything else touches apt
+        DEBIAN_FRONTEND=noninteractive apt-get remove -y "proxmox-kernel-$(echo "$n" | cut -d. -f1,2)-build-deps" >>"$RUN/install.log" 2>&1
+        apt-get check >>"$RUN/install.log" 2>&1 || fail "apt-get check is not clean after the build (see $RUN/install.log)"
+    fi
+    if [ "$BUILD_ONLY" = 1 ]; then
+        note "репетиция сборки: пакеты $kver собраны из исходников за $(( ($(date +%s) - t0) / 60 )) мин, ничего не установлено"
+        NEW_WORK=1
+        return 0
+    fi
+    install_debs "$kver" "$n" "${USE_BUILT_DEBS:-$KSRC}"
+    [ "$FORCE_MODULES" = 0 ] || force=(--force)
+    # dpkg's postinst hook starts the same builder in the background; it holds the builder's lock
+    # for a few seconds and finds no headers, so give our own run a few tries
+    for tries in 1 2 3 4 5 6; do
+        "$BUILDER" --kernel "$kver" "${force[@]}" >>"$RUN/builder.log" 2>&1
+        rc=$?
+        modules_ok "$kver" && break
+        [ "$rc" = 0 ] || break
+        sleep 20
+    done
+    if ! modules_ok "$kver"; then
+        if [ -d "$RUN/modules-backup" ]; then      # a reinstall over a working kernel: put its modules back
+            rm -rf "$LIBMOD/$kver/updates/cmpunlocker"
+            cp -a "$RUN/modules-backup" "$LIBMOD/$kver/updates/cmpunlocker"
+            depmod -a "$kver"
+        fi
+        fail "cmpunlocker modules for $kver were not built (see $RUN/builder.log)"
+    fi
+    apt-get check >>"$RUN/install.log" 2>&1 || fail "apt-get check is not clean after installing $kver"
+    unhide_kernel "$kver"
+    if [ -f "$LIBMOD/$stock/updates/cmpunlocker/nvidia.ko" ]; then unhide_kernel "$stock"
+    else log "the stock $stock stays out of the menu: no cmpunlocker modules were built for it"; fi
+    update_grub_if_dirty
+    rm -f "$STATE/trial-failed-$kver"      # a rebuilt kernel gets a new trial
+    kernel_ready "$kver" || fail "$kver is not complete after the installation"
+    if [ "$kver" = "$(uname -r)" ]; then      # a rebuild of the running version gets no trial boot: gate it here
+        mkdir -p "$RUN/gate-self"
+        GATE_SKIP_GUARD=1 WORK="$RUN/gate-self" "$GATE" "$kver" "$kver" >"$RUN/gate-self.out" 2>&1 \
+            || fail "the rebuilt $kver failed the pre-reboot gate: $(grep '^FAIL' "$RUN/gate-self.out" | cut -c6-110 | tr '\n' ';')"
+        log "kernel $n: gate ALL PASS for the rebuilt running version"
+    fi
+    NEW_WORK=1
+    note "ядро $kver установлено за $(( ($(date +%s) - t0) / 60 )) мин; сток $stock — $([ -f "$LIBMOD/$stock/updates/cmpunlocker/nvidia.ko" ] && echo 'с модулями, второй записью в меню' || echo 'без модулей, оставлен вне меню')"
+}
+
+step_kernel() {
+    local force=$1 s z want=()
+    hide_unprepared_stock
+    update_grub_if_dirty
+    for s in $(stock_kernels); do
+        z="${s/-pve/-z2p-pve}"
+        if [ -n "$force" ] && [ "$force" = "${s/-pve/}" ]; then want+=("$s"); continue; fi
+        needs_twin "$s" || continue
+        if [ -e "$STATE/trial-failed-$z" ]; then
+            log "kernel: $s has no -z2p twin, an earlier trial of $z failed - skipped (remove $STATE/trial-failed-$z to retry)"
+            note "сток-ядро $s не получает -z2p-двойник: пробный запуск $z раньше не удался. Повторить: удалить $STATE/trial-failed-$z"
+            continue
+        fi
+        kernel_ready "$z" && continue
+        want+=("$s")
+    done
+    if [ "${#want[@]}" = 0 ]; then
+        log "kernel: no stock kernel is waiting for its -z2p twin"
+        return 0
+    fi
+    s=$(printf '%s\n' "${want[@]}" | sort -V | tail -1)      # only the newest release is worth a build
+    build_and_install "${s/-pve/}"
+}
+
+stage_trial() {
+    local running newk oldk
+    running=$(uname -r)
+    newk=$(newest_ready_z2p)
+    if [ -z "$newk" ] || [ "$newk" = "$running" ]; then
+        log "kernel: nothing new to try (running $running, newest ready -z2p: ${newk:-none})"
+        return 0
+    fi
+    oldk=$running
+    case "$running" in
+        *-z2p-pve) ;;
+        *) oldk=$(z2p_kernels | grep -v "^$newk$" | while read -r k; do kernel_ready "$k" && echo "$k"; done | sort -V | tail -1) ;;
+    esac
+    [ -n "$oldk" ] && kernel_ready "$oldk" || fail "no complete -z2p kernel to fall back to"
+    if [ "$DRY" = 1 ]; then log "DRY: would arm the guard and run the pre-reboot gate for $newk (fallback $oldk)"; return 0; fi
+    mkdir -p "$STATE" "$ETC"
+    cat >"$GUARD_ENV" <<ENV
+# written by host-update $(date '+%F %T'); read by kernel-trial-guard and host-update postboot
+NEW_KERNEL=$newk
+OLD_KERNEL=$oldk
+STOCK_KERNEL=${newk/-z2p-pve/-pve}
+MARK=$STATE/kernel-confirmed-$newk
+STATE=$STATE
+ENV
+    rm -f "$STATE/kernel-confirmed-$newk"
+    "$SYSTEMCTL" enable "$GUARD_TIMER" >/dev/null 2>&1 || fail "cannot enable $GUARD_TIMER"
+    log "kernel: pre-reboot gate for $newk (fallback $oldk)"
+    mkdir -p "$RUN/gate"
+    if ! WORK="$RUN/gate" "$GATE" "$newk" "$oldk" >"$RUN/gate.out" 2>&1; then
+        hide_kernel "$newk"
+        hide_kernel "${newk/-z2p-pve/-pve}"
+        update_grub_if_dirty
+        "$SYSTEMCTL" disable "$GUARD_TIMER" >/dev/null 2>&1
+        fail "pre-reboot gate FAILED for $newk: $(grep '^FAIL' "$RUN/gate.out" | cut -c6-110 | tr '\n' ';')"
+    fi
+    log "kernel: gate ALL PASS"
+    if grep -q "kernel $newk staged" "$PENDING" 2>/dev/null; then
+        log "kernel: $newk was staged before, nothing new to report"
+    else
+        NEW_WORK=1
+        note "ядро $newk готово: гейт ALL PASS; откат на $oldk"
+    fi
+    stage_reboot "kernel $newk staged (fallback $oldk)"
+}
+
+decide_reboot() {
+    [ -s "$PENDING" ] || { log "nothing is staged for a reboot"; return 0; }
+    if [ "$NO_REBOOT" = 1 ]; then
+        log "--no-reboot: staged, not rebooting: $(tr '\n' ';' <"$PENDING")"
+        [ "$NEW_WORK" = 0 ] || note "ребут не делался (--no-reboot)"
+        return 0
+    fi
+    [ "$NEW_WORK" = 1 ] || { log "nothing new in this run: no report"; return 0; }
+    if [ "$REBOOT" != auto ]; then
+        log "REBOOT=$REBOOT: reboot when convenient: $(tr '\n' ';' <"$PENDING")"
+        note "ребут за вами (REBOOT=$REBOOT)"
+        return 0
+    fi
+    if in_window; then
+        log "inside the window ($WINDOW_START-$WINDOW_END)"
+        do_reboot || fail "the reboot was cancelled"
+    else
+        log "outside the window ($WINDOW_START-$WINDOW_END): $REBOOT_TIMER does it"
+        note "ребут в окне $WINDOW_START-$WINDOW_END"
+    fi
+}
+
+cmd_run() {
+    local after_apt=0 no_pkgs=0 no_reboot=0 dry=0 force_kernel=""
+    BUILD_ONLY=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --after-apt) after_apt=1 ;;
+            --build-only) BUILD_ONLY=1 ;;
+            --no-packages) no_pkgs=1 ;;
+            --no-reboot) no_reboot=1 ;;
+            --dry-run) dry=1 ;;
+            --no-mail) MAIL_ON=0 ;;
+            --use-built-debs) USE_BUILT_DEBS=${2:?DIR}; shift ;;
+            --force-kernel) force_kernel=${2:?REL}; shift ;;
+            *) usage; exit 2 ;;
+        esac
+        shift
+    done
+    [ "$after_apt" = 0 ] || no_pkgs=1
+    DRY=$dry
+    NO_REBOOT=$no_reboot
+    [ "$dry" = 0 ] || MAIL_ON=0
+    [ "$BUILD_ONLY" = 0 ] || [ -n "$force_kernel" ] || { echo "--build-only needs --force-kernel REL" >&2; exit 2; }
+    [ "$BUILD_ONLY" = 0 ] || [ -z "$USE_BUILT_DEBS" ] || { echo "--build-only and --use-built-debs exclude each other" >&2; exit 2; }
+    root_or_test
+    mkdir -p "$STATE/runs" || fail "cannot create $STATE"
+    exec 9>"$LOCK" || exit 1
+    flock -n 9 || { log "another host-update run is active - nothing to do"; [ "$NOTES" = /dev/null ] || rm -f "$NOTES"; exit 0; }
+    RUN="$STATE/runs/$(date +%Y%m%dT%H%M%S)"
+    mkdir -p "$RUN"
+    RUNLOG="$RUN/engine.log"
+    : >"$NOTES"
+    trap finish EXIT
+    log "=== host-update run (after-apt=$after_apt dry=$dry use-built-debs=${USE_BUILT_DEBS:+yes} force-kernel=${force_kernel:-no}) ==="
+    wait_for_apt
+    dpkg --audit >"$RUN/dpkg-audit.txt" 2>&1
+    preflight
+    [ "$no_pkgs" = 1 ] || step_packages
+    step_kernel "$force_kernel"
+    stage_trial
+    decide_reboot
+    log "=== done ==="
+}
+
+# ---- reboot -------------------------------------------------------------------------------------
+quiet() {
+    local sess req procs
+    QUIET_WHY=""
+    sess=$(who 2>/dev/null | grep -c -E '\([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\)')
+    [ -z "${SSH_CONNECTION:-}" ] || sess=$((sess - 1))
+    [ "$sess" -le 0 ] || { QUIET_WHY="на хосте $sess чужих ssh-сессий"; return 1; }
+    req=$(pct exec "$CT" -- bash /root/vllm-health.sh requests "$QUIET_MINUTES" 2>/dev/null | tail -1)
+    case "$req" in ''|*[!0-9]*) QUIET_WHY="число запросов к модели не получено (${req:-пусто})"; return 1 ;; esac
+    [ "$req" = 0 ] || { QUIET_WHY="$req запросов к модели за последние $QUIET_MINUTES мин"; return 1; }
+    if pct exec "$CT" -- bash /root/vllm-health.sh busy >/dev/null 2>&1; then QUIET_WHY="в CT $CT идут тесты или бенчмарки"; return 1; fi
+    procs=$(pgrep -f 'cmp-reload|gen3_retrain\.py|kexec|cmpunlocker-0\.5/driver/build\.sh|pct (reboot|stop|shutdown)' 2>/dev/null | wc -l)
+    [ "$procs" = 0 ] || { QUIET_WHY="на хосте идёт обслуживание ($procs процессов)"; return 1; }
+    return 0
+}
+
+withdraw_trial() {       # a staged kernel turned out not boot-worthy: out of the menu, guard off, nothing pending
+    local newk=$1
+    hide_kernel "$newk"
+    hide_kernel "${newk/-z2p-pve/-pve}"
+    update_grub_if_dirty
+    "$SYSTEMCTL" disable "$GUARD_TIMER" >/dev/null 2>&1
+    rm -f "$PENDING"
+}
+
+do_reboot() {
+    local dry=$DRY newk
+    if [ ! -s "$PENDING" ]; then log "nothing is staged for a reboot"; return 0; fi
+    log "staged: $(tr '\n' ';' <"$PENDING")"
+    newk=$(sed -n 's/^NEW_KERNEL=//p' "$GUARD_ENV" 2>/dev/null)
+    if [ -n "$newk" ] && [ "$newk" != "$(uname -r)" ] && grep -q "kernel $newk staged" "$PENDING"; then
+        if ! kernel_ready "$newk"; then
+            log "reboot cancelled: trial kernel $newk is no longer ready"
+            note "ребут отменён: ядро $newk больше не готово"
+            withdraw_trial "$newk"
+            return 1
+        fi
+        mkdir -p "$RUN/gate"
+        if ! WORK="$RUN/gate" "$GATE" "$newk" "$(uname -r)" >"$RUN/gate.out" 2>&1; then
+            log "reboot cancelled: pre-reboot gate FAILED for $newk: $(grep '^FAIL' "$RUN/gate.out" | cut -c6-110 | tr '\n' ';')"
+            note "ребут отменён: гейт не прошёл для $newk"
+            withdraw_trial "$newk"
+            return 1
+        fi
+        log "gate ALL PASS for $newk"
+    fi
+    if ! in_window; then log "outside the window ($WINDOW_START-$WINDOW_END) - not now"; return 0; fi
+    if ! quiet; then
+        log "postponed: $QUIET_WHY"
+        note "ребут отложен: $QUIET_WHY"
+        if [ $(( $(now_minutes) + QUIET_RETRY_MIN )) -lt "$(minutes "$WINDOW_END")" ]; then
+            systemd-run --quiet --collect --on-active="${QUIET_RETRY_MIN}min" --unit="host-update-reboot-retry-$(date +%s)" \
+                --timer-property=AccuracySec=30s "$SELF" reboot >/dev/null 2>&1 \
+                || log "WARN: could not schedule the retry"
+            log "retry in $QUIET_RETRY_MIN min"
+            note "повтор через $QUIET_RETRY_MIN мин"
+        else
+            log "no retry today: the window ends at $WINDOW_END"
+            note "следующая попытка — в следующем окне"
+        fi
+        return 0
+    fi
+    log "quiet and inside the window: rebooting"
+    note "ребут сейчас: $(tr '\n' ';' <"$PENDING")"
+    report 0 "[pve] host-update: ребут"
+    MAIL_ON=0                     # the mail above is the report of this run
+    sync
+    if [ "$dry" = 1 ]; then log "DRY: systemctl reboot"; return 0; fi
+    "$SYSTEMCTL" reboot
+    return 0
+}
+
+cmd_reboot() {
+    local dry=0
+    [ "${1:-}" != "--dry-run" ] || { dry=1; DRY=1; MAIL_ON=0; }
+    root_or_test
+    mkdir -p "$STATE/runs"
+    RUN="$STATE/runs/reboot-$(date +%Y%m%dT%H%M%S)"
+    mkdir -p "$RUN"
+    RUNLOG="$RUN/engine.log"
+    : >"$NOTES"
+    exec 9>"$LOCK" || exit 1
+    flock -n 9 || { log "a host-update run is active - it reboots by itself"; exit 0; }
+    trap finish EXIT
+    log "=== host-update reboot (dry=$dry) ==="
+    do_reboot
+}
+
+# ---- postboot -----------------------------------------------------------------------------------
+health_checks() {        # prints the names of the failing checks, nothing when all pass
+    [ "$(cat "$SYSFS/module/nvidia/parameters/cmp_a100_ss" 2>/dev/null)" = 1 ] || echo "cmp_a100_ss"
+    [ "$(cat "$SYSFS/module/nvidia/parameters/cmp_lmr" 2>/dev/null)" = 651 ] || echo "cmp_lmr"
+    [ "$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ')" -ge 3 ] || echo "gpus"
+    [ "$("$SYSTEMCTL" is-active gen3.service 2>/dev/null)" = active ] || echo "gen3"
+    st=$(pct status "$CT" 2>/dev/null) || st=""
+    [[ $st == *"status: running"* ]] || echo "ct$CT"
+    h=$(pct exec "$CT" -- bash /root/vllm-health.sh 2>/dev/null) || h=""
+    [[ $h == *"http=200"* ]] || echo "vllm"
+    return 0
+}
+
+cmd_postboot() {
+    local dry=0 running trial=0 pending="" bad="" limit applied=0 up staged_k
+    [ "${1:-}" != "--dry-run" ] || { dry=1; DRY=1; MAIL_ON=0; }
+    root_or_test
+    mkdir -p "$STATE"
+    [ -r "$GUARD_ENV" ] && . "$GUARD_ENV"
+    running=$(uname -r)
+    if [ -n "${NEW_KERNEL:-}" ] && [ "$NEW_KERNEL" = "$running" ] && [ -n "${MARK:-}" ] && [ ! -e "$MARK" ]; then trial=1; fi
+    [ -s "$PENDING" ] && pending=$(tr '\n' ';' <"$PENDING")
+    log "postboot: running $running, trial=$trial, staged: ${pending:-nothing}"
+    limit=$((TRIAL_CONFIRM_MIN * 60))
+    while :; do
+        up=$(cut -d. -f1 "$PROC/uptime")
+        if [ "$applied" = 0 ] && [ "$("$SYSTEMCTL" is-active gen3.service 2>/dev/null)" = active ]; then
+            if [ "$dry" = 1 ]; then
+                log "DRY: nvidia-smi -i $A100_BDF -pl $A100_POWER_W"
+                applied=1
+            elif nvidia-smi -i "$A100_BDF" -pl "$A100_POWER_W" >/dev/null 2>&1; then
+                applied=1
+                log "postboot: $A100_BDF power limit set to ${A100_POWER_W} W"
+            fi
+        fi
+        bad=$(health_checks | tr '\n' ' ')
+        [ -z "$bad" ] && break
+        [ "$up" -lt "$limit" ] || break
+        sleep 20
+    done
+    log "postboot: checks: ${bad:-all fine}"
+    if [ "$trial" = 1 ]; then
+        if [ -z "$bad" ]; then
+            if [ "$dry" = 1 ]; then
+                log "DRY: would write the confirm marker and disarm the guard"
+            else
+                mkdir -p "$(dirname "$MARK")"
+                echo "$running ok $(date -u +%FT%TZ) (host-update postboot: cards, gen3, CT$CT, vLLM up)" >"$MARK"
+                "$SYSTEMCTL" disable --now "$GUARD_TIMER" >/dev/null 2>&1
+                log "postboot: trial kernel $running CONFIRMED, guard disarmed"
+                send_mail_once "[pve] host-update: ядро $running подтверждено" \
+                    "Новое ядро $running поднялось и проверено после ребута: параметры драйвера, 3 карты, gen3, CT$CT, vLLM — в порядке. Лимит A100: ${A100_POWER_W} Вт."
+            fi
+        else
+            log "postboot: trial kernel $running NOT confirmed ($bad) - the guard will roll back"
+            send_mail_once "[pve] host-update: нужна помощь — ядро $running не подтвердилось" \
+                "После ребута ядро $running не прошло проверку за $TRIAL_CONFIRM_MIN мин: $bad.
+kernel-trial-guard перезагрузит хост на ${OLD_KERNEL:-?}. Новое ядро не будет пробоваться снова, пока не удалён $STATE/trial-failed-$running."
+            exit 1
+        fi
+    elif [ -n "$pending" ]; then
+        staged_k=$(printf '%s\n' "$pending" | tr ';' '\n' | sed -n 's/^.*kernel \([^ ]*\) staged.*/\1/p' | head -1)
+        if [ -n "$staged_k" ] && [ "$staged_k" != "$running" ]; then
+            log "postboot: booted $running while $staged_k was staged - rolled back"
+            send_mail_once "[pve] host-update: откат на $running" \
+                "После ребута загрузилось $running вместо $staged_k: сработал откат kernel-trial-guard (лог /var/log/kernel-trial-guard.log)."
+        elif [ -n "$bad" ]; then
+            send_mail_once "[pve] host-update: нужна помощь — после ребута не всё в порядке" \
+                "Ядро $running (прежнее). Не прошло проверку: $bad."
+        else
+            log "postboot: the reboot is done, everything is up"
+        fi
+    fi
+    [ "$dry" = 1 ] || rm -f "$PENDING"
+}
+
+send_mail_once() { [ "$MAIL_ON" = 1 ] || { log "DRY: mail '$1'"; return 0; }; send_mail "$1" "$2"; }
+
+# ---- apt hook, status, test mail ----------------------------------------------------------------
+cmd_apt_hook() {
+    ( flock -n 9 ) 9>"$LOCK" 2>/dev/null || return 0      # an engine run is active: it handles the kernel itself
+    # --no-block is essential: without it systemd-run waits for the oneshot to finish, the engine
+    # waits for apt to release the dpkg lock, and apt waits for this hook to return (seen 2026-11-30)
+    systemd-run --quiet --no-block --collect --unit="host-update-apt-$(date +%s)" --property=Type=oneshot --property=Nice=10 \
+        "$SELF" run --after-apt >/dev/null 2>&1 || true
+}
+
+cmd_status() {
+    local running k
+    running=$(uname -r)
+    echo "host: $(pveversion 2>/dev/null) | up since $(uptime -s 2>/dev/null) | GRUB default: $(grub_default)"
+    echo "kernels:"
+    for k in $(z2p_kernels); do
+        printf '  -z2p  %-22s %s%s%s\n' "$k" "$([ "$k" = "$running" ] && echo 'RUNNING ')" \
+            "$([ -e "$STATE/trial-failed-$k" ] && echo 'TRIAL-FAILED ')" "$(kernel_ready "$k" && echo ready || echo not-ready)"
+    done
+    for k in $(stock_kernels); do
+        printf '  stock %-22s %s\n' "$k" "$(hidden "$k" && echo 'hidden from GRUB (no ready -z2p twin)' || echo 'in the menu')"
+    done
+    if [ -s "$PENDING" ]; then echo "reboot staged:"; sed 's/^/  /' "$PENDING"; else echo "reboot staged: nothing"; fi
+    if [ -r "$GUARD_ENV" ]; then
+        . "$GUARD_ENV"
+        echo "guard: timer $(systemctl is-enabled "$GUARD_TIMER" 2>/dev/null)/$(systemctl is-active "$GUARD_TIMER" 2>/dev/null); NEW=${NEW_KERNEL:-} OLD=${OLD_KERNEL:-}; marker: $([ -n "${MARK:-}" ] && [ -e "$MARK" ] && echo present || echo absent)"
+    else
+        echo "guard: not configured"
+    fi
+    echo "settings: REBOOT=$REBOOT, window $WINDOW_START-$WINDOW_END, quiet >= $QUIET_MINUTES min, A100 ${A100_POWER_W} W, mail to $MAIL_TO"
+    echo "timers:"
+    systemctl list-timers --no-pager --no-legend host-update.timer "$REBOOT_TIMER" "$GUARD_TIMER" 2>/dev/null | awk '{print "  " substr($0, 1, 140)}'
+    [ -r "$STATE/last-run" ] && echo "last run: $(tr '\n' ' ' <"$STATE/last-run" | cut -c1-300)"
+    echo "packages: $(apt list --upgradable 2>/dev/null | grep -c upgradable) upgradable (cached package lists)"
+}
+
+cmd_motd() {              # the login banner: last run, what is staged, an unconfirmed trial kernel
+    local line="" rc="" stamp="" why="" trial=""
+    if [ -r "$STATE/last-run" ]; then
+        rc=$(sed -n 's/^rc=//p' "$STATE/last-run" | head -1)
+        stamp=$(tail -1 "$STATE/last-runs.log" 2>/dev/null | cut -d'|' -f1 | sed 's/ *$//')
+        why=$(grep -m1 'ОШИБКА' "$STATE/last-run" | cut -c9-110)
+    fi
+    case "$rc" in
+        "")   line="ещё не запускался" ;;
+        0)    line="последний запуск ${stamp:-?} — ок" ;;
+        *)    line="ВНИМАНИЕ: последний запуск ${stamp:-?} закончился ошибкой: ${why:-см. host-update status}" ;;
+    esac
+    if [ -s "$PENDING" ]; then line="$line | к ребуту: $(cut -d' ' -f3- "$PENDING" | tr '\n' ';' | sed 's/;$//')"
+    else line="$line | к ребуту: ничего"; fi
+    if [ -r "$GUARD_ENV" ]; then
+        . "$GUARD_ENV"
+        if [ -n "${NEW_KERNEL:-}" ] && [ "${NEW_KERNEL:-}" = "$(uname -r)" ] && [ ! -e "${MARK:-/nonexistent}" ]; then
+            line="$line | пробное ядро $NEW_KERNEL ещё не подтверждено (откат на ${OLD_KERNEL:-?} в $GUARD_TIMER)"
+        fi
+    fi
+    echo "> host-update: $line"
+    [ "$rc" = 0 ] || echo "> host-update: детали — host-update status, journalctl -u host-update, логи в $STATE/runs/"
+}
+
+cmd_notify_test() {
+    MAIL_ON=1
+    mkdir -p "$STATE"
+    send_mail "[pve] host-update: тест" "Письмо от host-update notify-test, $(date '+%F %T'). Если оно дошло, отчёты об обновлениях хоста приходят по тому же адресу."
+    echo "mail handed to $MAILER (see $STATE/mail.log)"
+}
+
+# ---- main ---------------------------------------------------------------------------------------
+case "${1:-}" in
+    status)        cmd_status ;;
+    run)           shift; cmd_run "$@" ;;
+    reboot)        shift; cmd_reboot "$@" ;;
+    postboot)      shift; cmd_postboot "$@" ;;
+    apt-hook)      cmd_apt_hook ;;
+    notify-test)   cmd_notify_test ;;
+    motd)          cmd_motd ;;
+    -h|--help|"")  usage ;;
+    *) echo "unknown command: $1" >&2; usage; exit 2 ;;
+esac

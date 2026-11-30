@@ -1,0 +1,12 @@
+[Unit]
+Description=Nightly host update (packages, the -z2p kernel, reboot inside the window)
+
+[Timer]
+# 04:30 local time: after host-update-reboot.timer (04:15), which reboots what a daytime
+# "Upgrade" in the GUI staged; a kernel build started now still ends inside the window.
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

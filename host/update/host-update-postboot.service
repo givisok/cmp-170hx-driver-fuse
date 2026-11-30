@@ -1,0 +1,12 @@
+[Unit]
+Description=After a boot: A100 power limit, confirm the trial kernel or let kernel-trial-guard roll back
+After=multi-user.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+TimeoutStartSec=40min
+ExecStart=/usr/local/sbin/host-update postboot
+
+[Install]
+WantedBy=multi-user.target

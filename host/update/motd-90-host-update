@@ -1,0 +1,5 @@
+#!/bin/sh
+# host-update: the state of the automatic host update in every login banner (ssh, node web Shell).
+# The same, in full: host-update status
+[ -x /usr/local/sbin/host-update ] || exit 0
+/usr/local/sbin/host-update motd 2>/dev/null

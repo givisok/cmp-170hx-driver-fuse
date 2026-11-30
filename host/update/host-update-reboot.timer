@@ -1,0 +1,10 @@
+[Unit]
+Description=Start of the reboot window: reboot what host-update staged
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+RandomizedDelaySec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target
