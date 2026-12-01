@@ -350,6 +350,12 @@ step_packages() {
 }
 
 # ---- run: kernel --------------------------------------------------------------------------------
+kparts() {                # release 7.0.14-31 -> KP_VER3=7.0.14 (the pve-kernel build directory is
+    KP_VER3=${1%-*}         # proxmox-kernel-7.0.14), KP_MAJMIN=7.0 (the package series), KP_KREL=31.
+    KP_MAJMIN=${KP_VER3%.*} # Found the hard way on 2026-12-01: "cut -d. -f1-3" leaves "-31" in the version.
+    KP_KREL=${1##*-}
+}
+
 makefile_release() {      # version a pve-kernel commit's Makefile builds, e.g. 7.0.14-31
     git show "$1:Makefile" 2>/dev/null | awk -F= '/^KERNEL_MAJ=/{maj=$2} /^KERNEL_MIN=/{min=$2} /^KERNEL_PATCHLEVEL=/{p=$2} /^KREL=/{rel=$2} \
         END{if (maj != "" && rel != "") print maj "." min "." p "-" rel}'
@@ -383,6 +389,9 @@ prepare_sources() {
     sed -i 's/^KREL_EXTRA=.*/KREL_EXTRA=-z2p/' Makefile
     [ "$(grep -E '^KREL_EXTRA=' Makefile)" = "KREL_EXTRA=-z2p" ] || fail "could not set KREL_EXTRA=-z2p"
     log "kernel $n: pve-kernel $(git log -1 --format='%h %s' | cut -c1-90)"
+    kparts "$n"
+    mkrelease=$(makefile_release HEAD) || mkrelease=""
+    [ "$mkrelease" = "$n" ] || fail "the checked-out pve-kernel builds '$mkrelease', not $n - not building"
     want=$(git ls-tree HEAD submodules/ubuntu-kernel | awk '{print $3}')
     [ -n "$want" ] || fail "cannot read the ubuntu-kernel commit of $commit"
     if ! git -C "$sub" cat-file -e "$want^{commit}" 2>/dev/null; then
@@ -407,20 +416,38 @@ prepare_sources() {
     log "kernel $n: preparing the build tree"
     nice -n "$BUILD_NICE" make build-dir-fresh >"$RUN/build-dir-fresh.log" 2>&1 || fail "make build-dir-fresh failed (see $RUN/build-dir-fresh.log)"
     ! grep -q -E 'FAILED|\.rej|Patch failed|malformed' "$RUN/build-dir-fresh.log" || fail "a patch failed while preparing the build tree"
-    local tree="proxmox-kernel-$(echo "$n" | cut -d. -f1-3)/ubuntu-kernel"
-    [ "$(grep -c 'CMP 170HX' "$tree/drivers/pci/quirks.c" 2>/dev/null)" -ge 5 ] && grep -q 'size += ALIGN(r_size, align)' "$tree/drivers/pci/setup-bus.c" \
-        || fail "the local PCI patches are not in the prepared tree $tree"
+    # both local patches must be in the tree that is about to be compiled
+    local tree="proxmox-kernel-$KP_VER3/ubuntu-kernel"
+    if [ ! -d "$tree" ]; then fail "the prepared tree $tree is missing after make build-dir-fresh (see $RUN/build-dir-fresh.log)"; fi
+    nq=$(grep -c 'CMP 170HX' "$tree/drivers/pci/quirks.c" 2>/dev/null) || nq=0
+    if [ "${nq:-0}" -lt 5 ] || ! grep -q 'size += ALIGN(r_size, align)' "$tree/drivers/pci/setup-bus.c"; then
+        fail "the local PCI patches are not in the prepared tree $tree"
+    fi
+    log "kernel $n: both PCI patches are in the prepared tree"
+}
+
+build_depends() {         # the Build-Depends field of a debian/control file, continuation lines joined
+    awk '/^Build-Depends:/ { p = 1; sub(/^Build-Depends:[[:space:]]*/, ""); printf "%s", $0; next }
+         p && /^[[:space:]]/ { sub(/[[:space:]]+/, " "); printf "%s", $0; next }
+         p { exit }' "$1"
 }
 
 build_debs() {
-    local n=$1 majmin ver3 changes i=0
-    majmin=$(echo "$n" | cut -d. -f1,2)
-    ver3=$(echo "$n" | cut -d. -f1-3)
-    changes="proxmox-kernel-${majmin}_${n}_amd64.changes"
+    local n=$1 changes i=0
+    kparts "$n"
+    changes="proxmox-kernel-${KP_MAJMIN}_${n}_amd64.changes"
     cd "$KSRC" || fail "kernel sources not found at $KSRC"
     apt_env
-    mk-build-deps -ir -t "apt-get -y -o Debug::NoLocking=1" "proxmox-kernel-$ver3/debian/control" >>"$RUN/build.log" 2>&1 \
-        || fail "mk-build-deps failed (see $RUN/build.log)"
+    # Build dependencies, satisfied straight from the control file. The metapackage mk-build-deps
+    # would install declares a Conflicts against every binary this source builds - i.e. against the
+    # -z2p kernel and headers of this very release whenever it is rebuilt (a rehearsal, a retry
+    # after a failed trial) - and dpkg then refuses it (seen 2026-12-01).
+    deps=$(build_depends "proxmox-kernel-$KP_VER3/debian/control") || deps=""
+    [ -n "$deps" ] || fail "no Build-Depends in proxmox-kernel-$KP_VER3/debian/control"
+    rm -f proxmox-kernel-*-build-deps_*.deb      # left behind by earlier mk-build-deps runs
+    log "kernel $n: build dependencies"
+    apt-get satisfy -y "$deps" >>"$RUN/build.log" 2>&1 \
+        || fail "cannot install the build dependencies (see $RUN/build.log)"
     [ ! -e "$changes" ] || fail "$changes exists before the build - stale files in $KSRC"
     log "kernel $n: make deb (30-50 min, nice $BUILD_NICE)"
     setsid nice -n "$BUILD_NICE" make deb >"$RUN/make-deb.log" 2>&1 </dev/null &
@@ -484,9 +511,9 @@ build_and_install() {
     [ -n "$USE_BUILT_DEBS" ] || prepare_sources "$n"
     [ -n "$USE_BUILT_DEBS" ] || build_debs "$n"
     if [ -z "$USE_BUILT_DEBS" ]; then
-        # the build-deps metapackage conflicts with the z2p headers (apt would offer to remove them):
-        # it must be gone before anything else touches apt
-        DEBIAN_FRONTEND=noninteractive apt-get remove -y "proxmox-kernel-$(echo "$n" | cut -d. -f1,2)-build-deps" >>"$RUN/install.log" 2>&1
+        # nothing of the build may leak into apt's state: a build-deps metapackage (from an older,
+        # manual mk-build-deps run) conflicts with the z2p headers, apt would offer to remove them
+        DEBIAN_FRONTEND=noninteractive apt-get remove -y "proxmox-kernel-$KP_MAJMIN-build-deps" >>"$RUN/install.log" 2>&1
         apt-get check >>"$RUN/install.log" 2>&1 || fail "apt-get check is not clean after the build (see $RUN/install.log)"
     fi
     if [ "$BUILD_ONLY" = 1 ]; then
@@ -653,6 +680,7 @@ cmd_run() {
     RUNLOG="$RUN/engine.log"
     : >"$NOTES"
     trap finish EXIT
+    trap 'exit 143' TERM INT      # a stopped run must not be reported as a quiet success
     log "=== host-update run (after-apt=$after_apt dry=$dry use-built-debs=${USE_BUILT_DEBS:+yes} force-kernel=${force_kernel:-no}) ==="
     wait_for_apt
     dpkg --audit >"$RUN/dpkg-audit.txt" 2>&1
@@ -748,6 +776,7 @@ cmd_reboot() {
     exec 9>"$LOCK" || exit 1
     flock -n 9 || { log "a host-update run is active - it reboots by itself"; exit 0; }
     trap finish EXIT
+    trap 'exit 143' TERM INT
     log "=== host-update reboot (dry=$dry) ==="
     do_reboot
 }

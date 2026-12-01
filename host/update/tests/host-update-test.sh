@@ -114,6 +114,10 @@ case " $* " in
         "${0%/*}/update-grub"
         exit 0 ;;
     *" remove "*) st_del "${@: -1}"; exit 0 ;;
+    *" satisfy "*)
+        echo "apt-get satisfy $3" >>"$R/apt-satisfy.log"
+        [ -e "$R/apt-satisfy-fails" ] && { echo "E: cannot satisfy" >&2; exit 100; }
+        exit 0 ;;
     *" list --upgradable "*) exit 0 ;;
 esac
 echo "apt-get stub: unhandled: $*" >>"$R/unhandled.log"; exit 0
@@ -284,6 +288,69 @@ printf 'updates/cmpunlocker/nvidia.ko: updates/cmpunlocker/nvidia-modeset.ko\nup
 echo "  $k: DONE" >>"$R/builder.log"
 exit 0
 EOF
+    cat >"$BIN/git" <<'EOF'
+#!/bin/bash
+# stands in for git in a pve-kernel checkout; objects live in $R/git
+. "${0%/*}/_lib.sh"
+G=$R/git
+if [ "$1" = -C ]; then shift 2; fi
+echo "$(pwd | sed "s#$R#T#") :: $*" >>"$R/git-calls.log"
+case " $* " in
+    " checkout -- Makefile ") cat "$G/Makefile.orig" >Makefile ;;
+    " fetch --no-recurse-submodules origin ") echo "fetch ok" ;;
+    " log origin/master --format=%H -n 400 -- Makefile ") cat "$G/log" ;;
+    " log origin/master --format=%H "*) awk -v b="${4%%~*}" '$1==b{exit} {print}' "$G/log" ;;
+    " show HEAD:Makefile ") cat Makefile ;;
+    " show "*":Makefile ") c=${2%:*}; [ -f "$G/$c.Makefile" ] && cat "$G/$c.Makefile" ;;
+    " checkout -q --detach "*) sha=${@: -1}; [ -e "$G/commit-$sha" ] || { echo "fatal: reference is not a tree: $sha" >&2; exit 128; } ;;
+    " checkout -q "*) c=${@: -1}; [ -f "$G/$c.Makefile" ] && cp "$G/$c.Makefile" Makefile ;;
+    " log -1 --format=%h %s ") echo "$(cat "$G/log" | head -1 | cut -c1-7) fake commit" ;;
+    " ls-tree HEAD submodules/ubuntu-kernel ") printf '160000 commit %s\tsubmodules/ubuntu-kernel\n' "$(cat "$G/submodule.sha")" ;;
+    " cat-file -e "*) sha=$(printf '%s' "$*" | grep -o -E '[0-9a-f]{40}' | head -1); [ -e "$G/commit-$sha" ] ;;
+    " ls-remote --tags origin ") cat "$G/ls-remote" ;;
+    " fetch --depth 1 origin refs/tags/"*":refs/tags/"*) sha=$(cut -f1 "$G/ls-remote"); : >"$G/commit-$sha"; echo "fetched tag" ;;
+    " fetch --depth 1 origin "*) sha=$(printf '%s' "$*" | grep -o -E '[0-9a-f]{40}' | head -1)
+        if [ -e "$G/fetch-sha-fails" ]; then echo "fatal: not our ref $sha" >&2; exit 128; fi
+        [ -z "$sha" ] || : >"$G/commit-$sha"; echo "fetched $sha" ;;
+    " submodule update --init --depth 1 submodules/zfsonlinux ") [ -e "$G/zfs-fails" ] && exit 1; exit 0 ;;
+    *) echo "git stub: unhandled: $*" >>"$R/unhandled.log"; exit 1 ;;
+esac
+EOF
+    cat >"$BIN/make" <<'EOF'
+#!/bin/bash
+# stands in for the pve-kernel Makefile: build-dir-fresh prepares proxmox-kernel-<ver>/ubuntu-kernel
+# with the patches from patches/kernel/ applied (real patch(1)), deb writes the packages
+. "${0%/*}/_lib.sh"
+[ -f Makefile ] || { echo "make: *** No Makefile.  Stop." >&2; exit 2; }
+getv() { awk -F= -v k="$1" '$1==k{print $2; exit}' Makefile; }
+ver="$(getv KERNEL_MAJ).$(getv KERNEL_MIN).$(getv KERNEL_PATCHLEVEL)"
+tree="proxmox-kernel-$ver/ubuntu-kernel"
+case "$1" in
+    build-dir-fresh)
+        rm -rf "proxmox-kernel-$ver" ./*.prepared   # as the real "make clean" does
+        rm -f ./*.deb ./*.dsc ./*.changes ./*.buildinfo ./*.build ./*.prepared
+        mkdir -p "$tree" "proxmox-kernel-$ver/debian"
+        ( cd submodules/ubuntu-kernel && find . -type f ) | while read -r f; do
+            mkdir -p "$tree/$(dirname "$f")"; cp "submodules/ubuntu-kernel/$f" "$tree/$f"; done
+        printf 'Source: proxmox-kernel-7.0\nSection: kernel\nBuild-Depends: fake-build-essential,\n fake-cc (>= 8),\n fake-rust | fake-rust2\n\nPackage: proxmox-kernel-fake\n' >"proxmox-kernel-$ver/debian/control"
+        for p in patches/kernel/990*.patch; do
+            echo "applying patch '$p'"
+            ( cd "$tree" && patch --batch -p1 ) <"$p" || { echo "patch failed: $p"; exit 2; }
+        done
+        [ -e "$R/make-drops-patches" ] && : >"$tree/drivers/pci/quirks.c"
+        [ -e "$R/make-drops-tree" ] && rm -rf "$tree"
+        echo "created build-directory: proxmox-kernel-$ver.prepared/" ;;
+    deb)
+        echo "make deb"
+        [ -e "$R/make-deb-fails" ] && { echo "make: *** [deb] Error 2"; exit 2; }
+        sleep 1
+        kver="$ver-$(getv KREL)$(getv KREL_EXTRA)-pve"
+        echo deb >"proxmox-kernel-${kver}_$ver-$(getv KREL)_amd64.deb"
+        echo deb >"proxmox-headers-${kver}_$ver-$(getv KREL)_amd64.deb"
+        echo changes >"proxmox-kernel-$(getv KERNEL_MAJ).$(getv KERNEL_MIN)_$ver-$(getv KREL)_amd64.changes" ;;
+    *) echo "make stub: unhandled: $*" >>"$R/unhandled.log"; exit 1 ;;
+esac
+EOF
     cat >"$BIN/fake-sendmail" <<'EOF'
 #!/bin/bash
 R=$HOST_UPDATE_TEST_ROOT
@@ -371,6 +438,33 @@ built_debs() {      # ready-made packages of REL
     echo deb >"$T/debs/proxmox-kernel-$1-z2p-pve_$1_amd64.deb"
     echo deb >"$T/debs/proxmox-headers-$1-z2p-pve_$1_amd64.deb"
 }
+mk_fake_ksrc() {     # a pve-kernel checkout as host-update expects it; REL = the release origin/master builds
+    local rel=$1
+    mkdir -p "$T/ksrc/patches/kernel" "$T/ksrc/submodules/ubuntu-kernel/drivers/pci" "$T/git"
+    local pl=${rel##*.}; pl=${pl%%-*}
+    printf 'KERNEL_MAJ=7\nKERNEL_MIN=0\nKERNEL_PATCHLEVEL=%s\nKREL=%s\nKREL_EXTRA=\n' "$pl" "${rel##*-}" >"$T/git/Makefile.orig"
+    cp "$T/git/Makefile.orig" "$T/ksrc/Makefile"; sed -i 's/^KREL_EXTRA=$/KREL_EXTRA=-z2p/' "$T/ksrc/Makefile"
+    local c
+    c=$(echo "$rel" | tr -d '.-')
+    printf '%sa\n%sb\naaa27\n' "$c" "$c" >"$T/git/log"
+    for c in ${c}a ${c}b aaa27; do
+        if [ "$c" = aaa27 ]; then printf 'KERNEL_MAJ=7\nKERNEL_MIN=0\nKERNEL_PATCHLEVEL=14\nKREL=27\nKREL_EXTRA=\n' >"$T/git/$c.Makefile"
+        else cp "$T/git/Makefile.orig" "$T/git/$c.Makefile"; fi
+    done
+    printf '/* base */\nDECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_GLI, 0x9755, pci_mask_replay_timer_timeout);\n#endif\n' >"$T/ksrc/submodules/ubuntu-kernel/drivers/pci/quirks.c"
+    printf '\t\t\tr_size = resource_size(r);\n\t\t\tsize += max(r_size, align);\n' >"$T/ksrc/submodules/ubuntu-kernel/drivers/pci/setup-bus.c"
+    { printf -- '--- a/drivers/pci/setup-bus.c\n+++ b/drivers/pci/setup-bus.c\n@@ -1,2 +1,2 @@\n'
+      printf ' \t\t\tr_size = resource_size(r);\n-\t\t\tsize += max(r_size, align);\n+\t\t\tsize += ALIGN(r_size, align);\n'
+    } >"$T/ksrc/patches/kernel/9901-pci-size-bridge-window-for-child-alignment.patch"
+    { printf -- '--- a/drivers/pci/quirks.c\n+++ b/drivers/pci/quirks.c\n@@ -1,3 +1,8 @@\n'
+      printf ' /* base */\n DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_GLI, 0x9755, pci_mask_replay_timer_timeout);\n #endif\n'
+      printf '+/* CMP 170HX: one */\n+/* CMP 170HX: two */\n+/* CMP 170HX: three */\n+/* CMP 170HX: four */\n+/* CMP 170HX: five */\n'
+    } >"$T/ksrc/patches/kernel/9902-pci-quirk-cmp170hx-rebar-early-32g.patch"
+    echo "d28b7c099eda89b057b35f9d60cfa230ace3adb4" >"$T/git/submodule.sha"
+    : >"$T/git/commit-d28b7c099eda89b057b35f9d60cfa230ace3adb4"
+    printf 'd28b7c099eda89b057b35f9d60cfa230ace3adb4\trefs/tags/Proxmox-7.0-20261116\n' >"$T/git/ls-remote"
+}
+
 trial_env() {       # the guard env as host-update writes it for a staged kernel $1 with fallback $2
     mkdir -p "$T/state" "$T/sc-enabled"
     printf 'NEW_KERNEL=%s\nOLD_KERNEL=%s\nSTOCK_KERNEL=%s\nMARK=%s/kernel-confirmed-%s\nSTATE=%s\n' \
@@ -828,6 +922,88 @@ sc_24() {      # the stock kernel gets no driver: it stays out of the menu, the 
     assert_has "mail says the stock has no modules" "$(cat "$T/mailbox")" "без модулей"
 }
 
+sc_25() {      # the real build path on a fake source tree: --build-only end to end
+    command -v patch >/dev/null || { echo "    SKIP  patch(1) not installed here"; return 0; }
+    mk_fake_ksrc 7.0.14-31
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_rc "build-only" 0 "$(rc)"
+    assert_has "log: checkout" "$(elogs)" "pve-kernel 701431a fake commit"
+    assert_has "log: patches in the tree" "$(elogs)" "both PCI patches are in the prepared tree"
+    assert_eq "build directory of pve-kernel 7.0.14 (not 7.0.14-31)" "proxmox-kernel-7.0.14" "$(cd "$T/ksrc" && find . -maxdepth 1 -type d -name 'proxmox-kernel-*' | sed 's#^./##' | sort -u)"
+    assert_has "build dependencies taken from the control of proxmox-kernel-7.0.14" "$(cat "$T/apt-satisfy.log")" "fake-build-essential, fake-cc (>= 8), fake-rust | fake-rust2"
+    assert_eq "KREL_EXTRA=-z2p in the checked-out Makefile" "KREL_EXTRA=-z2p" "$(grep -E '^KREL_EXTRA=' "$T/ksrc/Makefile")"
+    assert_eq "5 markers in the prepared quirks.c" 5 "$(grep -c 'CMP 170HX' "$T/ksrc/proxmox-kernel-7.0.14/ubuntu-kernel/drivers/pci/quirks.c")"
+    assert_has "ALIGN in the prepared setup-bus.c" "$(cat "$T/ksrc/proxmox-kernel-7.0.14/ubuntu-kernel/drivers/pci/setup-bus.c")" "size += ALIGN(r_size, align)"
+    assert_file "packages were built" "$T/ksrc/proxmox-kernel-7.0_7.0.14-31_amd64.changes"
+    assert_has "rehearsal reported" "$(cat "$T/mailbox")" "репетиция сборки"
+    assert_eq "nothing was installed" 0 "$(grep -c "dpkg -i" "$T/dpkg.log" 2>/dev/null || echo 0)"
+    assert_eq "no build-deps metapackage is installed (it would conflict with the same-release z2p packages)" 0 "$(grep -c 'build-deps' "$T/dpkg-status")"
+    assert_file "the kernel package was built" "$T/ksrc/proxmox-kernel-7.0.14-31-z2p-pve_7.0.14-31_amd64.deb"
+    assert_file "the headers package was built" "$T/ksrc/proxmox-headers-7.0.14-31-z2p-pve_7.0.14-31_amd64.deb"
+    assert_nofile "no dpkg -i" "$T/dpkg.log"
+}
+
+sc_26() {      # the patches no longer apply to the new sources: stop before building anything
+    command -v patch >/dev/null || { echo "    SKIP  patch(1) not installed here"; return 0; }
+    mk_fake_ksrc 7.0.14-31
+    printf '\t\t\tr_size = resource_size(r);\n\t\t\tsize += max(r_size, align2);\n' >"$T/ksrc/submodules/ubuntu-kernel/drivers/pci/setup-bus.c"
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_rc "fails" 1 "$(rc)"
+    assert_has "says a rebase is needed" "$(elogs)" "does not apply to the 7.0.14-31 sources - it needs a rebase"
+    assert_nofile "no build dependencies were installed" "$T/apt-satisfy.log"
+    assert_nofile "nothing was built" "$T/ksrc/proxmox-kernel-7.0_7.0.14-31_amd64.changes"
+    assert_eq "GRUB untouched" "7.0.14-31-z2p-pve" "$(grub_default)"
+    assert_has "mail asks for help" "$(subjects)" "нужна помощь"
+}
+
+sc_27() {      # the sources on origin/master do not build that release: nothing is built
+    command -v patch >/dev/null || { echo "    SKIP  patch(1) not installed here"; return 0; }
+    mk_fake_ksrc 7.0.14-29
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_rc "fails" 1 "$(rc)"
+    assert_has "says the sources are not there" "$(elogs)" "has no commit for release 7.0.14-31 yet"
+    assert_nofile "nothing was built" "$T/mk-build-debs.log"
+}
+
+sc_28() {      # the kernel source commit is not local: fetched by hash, else by its tag, else stop
+    command -v patch >/dev/null || { echo "    SKIP  patch(1) not installed here"; return 0; }
+    mk_fake_ksrc 7.0.14-31
+    rm -f "$T/git/commit-d28b7c099eda89b057b35f9d60cfa230ace3adb4"
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_rc "fetched by hash" 0 "$(rc)"
+    assert_has "log" "$(elogs)" "fetching the kernel source commit d28b7c099eda89b057b35f9d60cfa230ace3adb4"
+    rm -f "$T/git/commit-d28b7c099eda89b057b35f9d60cfa230ace3adb4"; : >"$T/git/fetch-sha-fails"
+    rm -rf "$T"/state/runs/*
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_rc "fetched by its tag" 0 "$(rc)"
+    rm -f "$T/git/commit-d28b7c099eda89b057b35f9d60cfa230ace3adb4"; : >"$T/git/ls-remote"; rm -rf "$T"/state/runs/*
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_rc "cannot fetch: fails" 1 "$(rc)"
+    assert_has "log" "$(elogs | tail -5)" "cannot fetch the kernel source commit"
+    assert_nofile "nothing was built" "$T/mk-build-debs.log"
+}
+
+sc_29() {      # the build itself fails or its result lacks the patches: reported, nothing installed
+    command -v patch >/dev/null || { echo "    SKIP  patch(1) not installed here"; return 0; }
+    mk_fake_ksrc 7.0.14-31
+    : >"$T/make-deb-fails"
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_rc "build failed" 1 "$(rc)"
+    assert_has "log names it" "$(elogs)" "the kernel build did not produce proxmox-kernel-7.0_7.0.14-31_amd64.changes"
+    assert_has "log shows the tail of make" "$(elogs)" "make: *** [deb] Error 2"
+    rm -f "$T/make-deb-fails"; : >"$T/make-drops-patches"; rm -rf "$T"/state/runs/*
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_rc "tree without the patches" 1 "$(rc)"
+    assert_has "log names it" "$(elogs)" "the local PCI patches are not in the prepared tree proxmox-kernel-7.0.14/ubuntu-kernel"
+    rm -f "$T/make-drops-patches"; : >"$T/make-drops-tree"; rm -rf "$T"/state/runs/*
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_has "tree missing" "$(elogs)" "the prepared tree proxmox-kernel-7.0.14/ubuntu-kernel is missing"
+    rm -f "$T/make-drops-tree"; : >"$T/apt-satisfy-fails"; rm -rf "$T"/state/runs/*
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_has "build dependencies failed" "$(elogs)" "cannot install the build dependencies"
+    assert_nofile "no packages in any of those" "$T/ksrc/proxmox-kernel-7.0_7.0.14-31_amd64.changes"
+}
+
 # ---- run ----------------------------------------------------------------------------------------
 mkstubs "$BASE/bin"
 run_scenario "baseline: status and a run with nothing to do" sc_0
@@ -856,12 +1032,17 @@ run_scenario "--build-only: options and the safe failure on a tree without sourc
 run_scenario "the apt hook fires while apt is busy: the engine waits" sc_22
 run_scenario "stale old kernels are left alone, also when a run fails" sc_23
 run_scenario "stock kernel without a driver stays out of the menu" sc_24
+run_scenario "the real build path on a fake source tree: --build-only end to end" sc_25
+run_scenario "patches that no longer apply: stop before building" sc_26
+run_scenario "sources do not build that release: nothing is built" sc_27
+run_scenario "kernel source commit not local: by hash, by tag, or stop" sc_28
+run_scenario "the build fails or its tree lacks the patches" sc_29
 
 for f in "$BASE"/sc.*/unhandled.log; do
     [ -e "$f" ] || continue
     echo "UNHANDLED STUB CALLS in $f:"; cat "$f"
 done
-[ -z "$FILTER" ] || echo "(filter: '$FILTER'; ran ${#SCENARIOS[@]} of 26 scenarios)"
+[ -z "$FILTER" ] || echo "(filter: '$FILTER'; ran ${#SCENARIOS[@]} of 31 scenarios)"
 echo
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" = 0 ]
