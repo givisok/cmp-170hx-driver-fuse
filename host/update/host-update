@@ -360,23 +360,32 @@ makefile_release() {      # version a pve-kernel commit's Makefile builds, e.g. 
     git show "$1:Makefile" 2>/dev/null | awk -F= '/^KERNEL_MAJ=/{maj=$2} /^KERNEL_MIN=/{min=$2} /^KERNEL_PATCHLEVEL=/{p=$2} /^KREL=/{rel=$2} \
         END{if (maj != "" && rel != "") print maj "." min "." p "-" rel}'
 }
-release_commit() {        # newest commit on origin/master that builds release $1
-    local want=$1 c v bump=""
+release_commit() {        # the commit of release $1 that the twin is built from
+    # A release is known by its version AND by its kernel source. "The newest commit that builds
+    # release N" is master's head whenever master has moved on to the next release without raising
+    # KREL: on 2026-12-09 Proxmox moved the source to Ubuntu-7.0.0-51.51 under KREL=7.0.14-33, the
+    # twin built from it was another kernel under the release's name (no sata_inic162x any more),
+    # and its gate refused it (2026-12-11). So the release's first commit gives the source, and the
+    # twin is built from the newest commit of the release that still stands on that source.
+    local want=$1 c v first="" src=""
     for c in $(git log origin/master --format=%H -n 400 -- Makefile); do
         v=$(makefile_release "$c") || continue
-        [ "$v" = "$want" ] && { bump=$c; break; }
-        if [ "$(printf '%s\n%s\n' "$v" "$want" | sort -V | head -1)" = "$v" ]; then break; fi   # older than wanted
+        [ "$v" = "$want" ] && { first=$c; continue; }
+        if [ "$(printf '%s\n%s\n' "$v" "$want" | sort -V | head -1)" = "$v" ]; then break; fi   # older than wanted: the release is over
     done
-    [ -n "$bump" ] || return 1
-    for c in $(git log origin/master --format=%H "$bump~1..origin/master"); do
+    [ -n "$first" ] || return 1
+    src=$(git ls-tree "$first" submodules/ubuntu-kernel 2>/dev/null | awk '{print $3}')
+    [ -n "$src" ] || { echo "$first"; return 0; }
+    for c in $(git log origin/master --format=%H "$first~1..origin/master"); do
         v=$(makefile_release "$c") || continue
-        [ "$v" = "$want" ] && { echo "$c"; return 0; }
+        [ "$v" = "$want" ] || continue
+        [ "$(git ls-tree "$c" submodules/ubuntu-kernel 2>/dev/null | awk '{print $3}')" = "$src" ] && { echo "$c"; return 0; }
     done
-    echo "$bump"
+    echo "$first"
 }
 
 prepare_sources() {
-    local n=$1 sub=submodules/ubuntu-kernel want tag p commit
+    local n=$1 sub=submodules/ubuntu-kernel want tag p commit head_src
     cd "$KSRC" || fail "kernel sources not found at $KSRC"
     for p in patches/kernel/9901-*.patch patches/kernel/9902-*.patch; do
         [ -s "$p" ] || fail "kernel patch missing: $KSRC/$p"
@@ -394,6 +403,10 @@ prepare_sources() {
     [ "$mkrelease" = "$n" ] || fail "the checked-out pve-kernel builds '$mkrelease', not $n - not building"
     want=$(git ls-tree HEAD submodules/ubuntu-kernel | awk '{print $3}')
     [ -n "$want" ] || fail "cannot read the ubuntu-kernel commit of $commit"
+    head_src=$(git ls-tree origin/master submodules/ubuntu-kernel 2>/dev/null | awk '{print $3}')
+    if [ -n "$head_src" ] && [ "$head_src" != "$want" ]; then
+        log "kernel $n: origin/master already stands on kernel source ${head_src:0:9}; the twin keeps the release's source ${want:0:9}"
+    fi
     if ! git -C "$sub" cat-file -e "$want^{commit}" 2>/dev/null; then
         log "kernel $n: fetching the kernel source commit $want"
         if ! timeout 1200 git -C "$sub" fetch --depth 1 origin "$want" >>"$RUN/git.log" 2>&1; then

@@ -303,9 +303,12 @@ case " $* " in
     " show HEAD:Makefile ") cat Makefile ;;
     " show "*":Makefile ") c=${2%:*}; [ -f "$G/$c.Makefile" ] && cat "$G/$c.Makefile" ;;
     " checkout -q --detach "*) sha=${@: -1}; [ -e "$G/commit-$sha" ] || { echo "fatal: reference is not a tree: $sha" >&2; exit 128; } ;;
-    " checkout -q "*) c=${@: -1}; [ -f "$G/$c.Makefile" ] && cp "$G/$c.Makefile" Makefile ;;
-    " log -1 --format=%h %s ") echo "$(cat "$G/log" | head -1 | cut -c1-7) fake commit" ;;
-    " ls-tree HEAD submodules/ubuntu-kernel ") printf '160000 commit %s\tsubmodules/ubuntu-kernel\n' "$(cat "$G/submodule.sha")" ;;
+    " checkout -q "*) c=${@: -1}; [ -f "$G/$c.Makefile" ] && cp "$G/$c.Makefile" Makefile && echo "$c" >"$G/checked-out" ;;
+    " log -1 --format=%h %s ") echo "$( (cat "$G/checked-out" 2>/dev/null || head -n 1 "$G/log") | cut -c1-7) fake commit" ;;
+    # the kernel source a commit points to: $G/<commit>.submodule, else the one of $G/submodule.sha
+    " ls-tree "* ) c=$2; [ "$c" = origin/master ] && c=$(head -n 1 "$G/log")
+        f="$G/$c.submodule"; [ -f "$f" ] || f="$G/submodule.sha"
+        [ -f "$f" ] && printf '160000 commit %s\tsubmodules/ubuntu-kernel\n' "$(cat "$f")" ;;
     " cat-file -e "*) sha=$(printf '%s' "$*" | grep -o -E '[0-9a-f]{40}' | head -1); [ -e "$G/commit-$sha" ] ;;
     " ls-remote --tags origin ") cat "$G/ls-remote" ;;
     " fetch --depth 1 origin refs/tags/"*":refs/tags/"*) sha=$(cut -f1 "$G/ls-remote"); : >"$G/commit-$sha"; echo "fetched tag" ;;
@@ -1004,6 +1007,22 @@ sc_29() {      # the build itself fails or its result lacks the patches: reporte
     assert_nofile "no packages in any of those" "$T/ksrc/proxmox-kernel-7.0_7.0.14-31_amd64.changes"
 }
 
+sc_30() {      # origin/master has moved on to another kernel source without raising KREL: the twin keeps the release's source
+    command -v patch >/dev/null || { echo "    SKIP  patch(1) not installed here"; return 0; }
+    mk_fake_ksrc 7.0.14-31
+    echo "6659ce26cc490d75258e0449f1ffedda58ae438f" >"$T/git/701431a.submodule"       # master's head: the next release's source
+    : >"$T/git/commit-6659ce26cc490d75258e0449f1ffedda58ae438f"                     # it could be fetched - it must not be used
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_rc "build-only" 0 "$(rc)"
+    assert_has "log: the release's commit, not master's head" "$(elogs)" "pve-kernel 701431b fake commit"
+    assert_eq "master's head was not checked out" 0 "$(grep -c 'checkout -q 701431a$' "$T/git-calls.log" 2>/dev/null)"
+    assert_has "log: says why" "$(elogs)" "origin/master already stands on kernel source 6659ce26c; the twin keeps the release's source d28b7c099"
+    assert_eq "the next release's source was not fetched" 0 "$(grep -c 'fetching the kernel source commit 6659ce26c' <<<"$(elogs)")"
+    assert_eq "the release's source was asked for" 1 "$(grep -c 'checkout -q --detach d28b7c099eda89b057b35f9d60cfa230ace3adb4' "$T/git-calls.log" 2>/dev/null || echo 0)"
+    assert_file "packages were built all the same" "$T/ksrc/proxmox-kernel-7.0.14-31-z2p-pve_7.0.14-31_amd64.deb"
+    assert_eq "5 markers in the prepared quirks.c" 5 "$(grep -c 'CMP 170HX' "$T/ksrc/proxmox-kernel-7.0.14/ubuntu-kernel/drivers/pci/quirks.c")"
+}
+
 # ---- run ----------------------------------------------------------------------------------------
 mkstubs "$BASE/bin"
 run_scenario "baseline: status and a run with nothing to do" sc_0
@@ -1034,6 +1053,7 @@ run_scenario "stale old kernels are left alone, also when a run fails" sc_23
 run_scenario "stock kernel without a driver stays out of the menu" sc_24
 run_scenario "the real build path on a fake source tree: --build-only end to end" sc_25
 run_scenario "patches that no longer apply: stop before building" sc_26
+run_scenario "origin/master moved on to another kernel source under the same release: the twin keeps the release's source" sc_30
 run_scenario "sources do not build that release: nothing is built" sc_27
 run_scenario "kernel source commit not local: by hash, by tag, or stop" sc_28
 run_scenario "the build fails or its tree lacks the patches" sc_29
@@ -1042,7 +1062,7 @@ for f in "$BASE"/sc.*/unhandled.log; do
     [ -e "$f" ] || continue
     echo "UNHANDLED STUB CALLS in $f:"; cat "$f"
 done
-[ -z "$FILTER" ] || echo "(filter: '$FILTER'; ran ${#SCENARIOS[@]} of 31 scenarios)"
+[ -z "$FILTER" ] || echo "(filter: '$FILTER'; ran ${#SCENARIOS[@]} of $(grep -cE '^run_scenario "' "$0") scenarios)"
 echo
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" = 0 ]
