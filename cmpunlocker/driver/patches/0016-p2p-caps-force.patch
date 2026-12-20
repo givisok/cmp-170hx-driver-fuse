@@ -1,0 +1,70 @@
+diff -ruN a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
+--- a/kernel-open/nvidia/nv-pci.c	2026-12-20 11:22:45.619993797 +0300
++++ b/kernel-open/nvidia/nv-pci.c	2026-12-20 11:22:58.375638363 +0300
+@@ -110,6 +110,17 @@
+ MODULE_PARM_DESC(cmp_lmr,
+     "cmpunlocker: CMP 170HX LOCAL_MEMORY_RANGE override (-1=profile 0x20b/64GiB, 0x28b=80GiB)");
+ 
++// cmpunlocker: opt-in PCIe P2P caps force for the CMP 170HX (10de:20c2, 10de:2082).
++//   0  stock behaviour: GSP reports PCIe P2P unsupported, canAccessPeer stays
++//      false and NCCL uses SHM (default; a production boot is never affected)
++//   1  force pcieP2PRead/WriteCaps to OK for CMP device IDs so the BAR1 P2P
++//      path (0011/0013/0015) can be selected. Read by gpu.c _gpuInitPcieP2PCapability.
++//      Trial only: needs 64G static BAR1 + RMForceStaticBar1=1 + RMPcieP2PType=1.
++int cmp_p2p = 0;
++module_param(cmp_p2p, int, 0444);
++MODULE_PARM_DESC(cmp_p2p,
++    "cmpunlocker: CMP 170HX PCIe P2P caps force (0=off/stock, 1=force caps OK for BAR1 P2P trial)");
++
+ static void
+ nv_check_and_exclude_gpu(
+     nvidia_stack_t *sp,
+diff -ruN a/src/nvidia/src/kernel/gpu/gpu.c b/src/nvidia/src/kernel/gpu/gpu.c
+--- a/src/nvidia/src/kernel/gpu/gpu.c	2026-12-20 11:22:45.616599178 +0300
++++ b/src/nvidia/src/kernel/gpu/gpu.c	2026-12-20 11:23:34.699332874 +0300
+@@ -2504,6 +2504,9 @@
+     return rmStatus;
+ }
+ 
++// cmpunlocker: opt-in PCIe P2P caps force parameter, defined in nv-pci.c (0016).
++extern int cmp_p2p;
++
+ static void
+ _gpuInitPcieP2PCapability
+ (
+@@ -2531,6 +2534,35 @@
+     pGpu->pcieP2PReadCaps = p2pCapsParams.p2pReadCapsStatus;
+     pGpu->pcieP2PWriteCaps = p2pCapsParams.p2pWriteCapsStatus;
+     pGpu->bPcieP2PSkipChipsetCheck = p2pCapsParams.bSkipChipsetCheck;
++
++    //
++    // cmpunlocker P2P (opt-in via cmp_p2p=1, default 0 = stock): GSP reports PCIe
++    // P2P as unsupported on the CMP 170HX, which keeps cudaDeviceCanAccessPeer
++    // false and forces NCCL onto SHM. Force the read/write caps to OK
++    // (NV0000_P2P_CAPS_STATUS_OK == 0) for CMP device IDs only, so the BAR1 P2P
++    // path restored by 0011/0013/0015 can actually be selected. This mirrors
++    // bayley's cmpUnlockForceP2PCaps (0007) but is gated by a module parameter
++    // instead of a build flag, so a production boot (cmp_p2p unset) is unchanged.
++    //
++    // Forcing the caps is NOT the same as P2P working: it needs 64G static BAR1
++    // + RMForceStaticBar1=1 + RMPcieP2PType=1 and a topology that really carries
++    // peer traffic. Where it does not, transfers time out instead of falling back
++    // to SHM -- so this is trial-only and must be re-verified with an alias-proof
++    // content test on this host before trusting it.
++    //
++    if (cmp_p2p != 0)
++    {
++        NvU32 cmpDevId = pGpu->idInfo.PCIDeviceID >> 16;
++
++        if ((cmpDevId == 0x20C2) || (cmpDevId == 0x2082))
++        {
++            NV_PRINTF(LEVEL_ERROR,
++                      "CMPUNLOCK: forcing PCIe P2P caps OK for CMP devId=0x%x (cmp_p2p)\n",
++                      cmpDevId);
++            pGpu->pcieP2PReadCaps  = 0;
++            pGpu->pcieP2PWriteCaps = 0;
++        }
++    }
+ }
+ 
+ // TODO: Merge structurally equivalent code with other gpuState* functions.

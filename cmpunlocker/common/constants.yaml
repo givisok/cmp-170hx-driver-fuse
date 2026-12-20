@@ -160,6 +160,9 @@ unlocks:
   p2p_readcap:
     patch: 0015-bar1p2p-readcap-override.patch
     registers: {}
+  p2p_caps_force:
+    patch: 0016-p2p-caps-force.patch
+    registers: {}
   gpu_name:
     patch: name-string.patch
     registers: {}

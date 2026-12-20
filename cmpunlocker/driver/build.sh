@@ -61,6 +61,7 @@ PATCH_ORDER=(
     0011-p2p-bar1.patch
     0013-skip-mailbox-peer-preinit.patch
     0015-bar1p2p-readcap-override.patch
+    0016-p2p-caps-force.patch
     cmp-sku-mask.patch
 )
 PATCH_FILES=()
