@@ -44,13 +44,33 @@ System stayed **alive** (no power button needed). `sync; reboot -f` silently NO-
 P2P matrix GNS again. The trial had explicitly `docker stop`'d qwen-intel, so it was
 started by hand after the reboot.
 
-## Conclusion
-bayley's static-BAR1 P2P needs **BAR1 ≥ top-of-VRAM** so the firmware is reachable.
-On these 80G cards that means **≥80G → 128G BAR1**, i.e. editing kernel quirk
-`9902-...-rebar-early-32g.patch` (32G→128G) plus address-space headroom
-(3×128G at 256G stride ≈ 768G; `pci=hpmmioprefsize` + BIOS MMIO window). That is a
-**kernel / boot change** — precisely the risk this probe was meant to avoid. The
-no-kernel-change path cannot work with static BAR1.
+## Second probe — caps force WITHOUT static BAR1 (14:13 MSK)
+To test whether P2P could work without the kernel change, loaded the trial module
+with `cmp_p2p=1` but **without** `RMForceStaticBar1`/`RMPcieP2PType` (32G BAR1,
+kernel unchanged). Boot was fine (no 0x65). Result:
+- `canAccessPeer` = **True on all 6 directions**; `cudaDeviceEnablePeerAccess` rc=0.
+- **peer copy 0->1 = MISMATCH at only 1.61 GB/s** → the P2P data path CORRUPTS data.
 
-Not worth it for the ~0 gain on the current PP=3 / PP3 serving. `0016` stays ready
-on this branch if a 4th-card TP plan ever justifies the kernel BAR1 change.
+This is bayley's warned failure mode: caps forced, but the path does not carry
+traffic correctly. Without static BAR1 the BAR1 peer-PTEs point at the wrong place
+→ **silent corruption**. DANGEROUS for serving (wrong outputs). So `cmp_p2p=1`
+without static BAR1 must NOT be used for production.
+
+## Conclusion
+- Static BAR1 at 32G on 80G cards breaks GSP boot (0x65): firmware at top of 80G is
+  beyond the 32G BAR1.
+- Caps force without static BAR1 advertises P2P but corrupts peer copies.
+- **Working P2P therefore requires bayley static-BAR1, which on these 80G cards needs
+  BAR1 ≥ top-of-VRAM → 128G** (current `REBAR_cap=0xffc00` advertises only to 32G;
+  GA100/A100 silicon supports 128G, to be confirmed). That means editing kernel quirk
+  `9902-...-rebar-early-32g.patch` (32G→128G: CYA 0x2F→0x31, CFG 0x80000009→0x8000000B,
+  REBAR size 15→17, cap check BIT(19)→BIT(21)) plus address-space headroom
+  (3×128G ≈ 768G; `pci=hpmmioprefsize` + BIOS MMIO window). A **kernel / boot change**
+  with a residual pre-systemd-hang risk (kernel-trial-guard does not cover it; no
+  console/IPMI).
+- The no-kernel-change path does NOT give working P2P.
+
+Target model: **NemoChonk-Nano-95B-A7B-Preview** (ninjas28/Mistral5-vLLM-CMP170HX,
+TP2). It boots without P2P (NCCL SHM, slower); P2P is for the LL/CE all-reduce speed.
+Decision pending: accept the 128G kernel change for working P2P, or run NemoChonk
+without P2P. `0016` stays on this branch; do NOT enable cmp_p2p without static BAR1.
