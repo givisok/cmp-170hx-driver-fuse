@@ -1,0 +1,25 @@
+#!/bin/bash
+# Conditional nvidia module load for the 3x CMP 170HX rig (P2P on 128G BAR1 only).
+#
+# P2P needs cmp_p2p=1 AND RMForceStaticBar1=1 (static 1:1 BAR1). The static BAR1 must
+# reach the GSP firmware/WPR region at the top of the 80 GiB VRAM, so it is only safe
+# when BAR1 >= 80G -> the 128G BAR1 kernel (*z2p128g*). On a 32G BAR1 kernel static
+# BAR1 hangs GSP boot (0x65), and cmp_p2p WITHOUT static BAR1 corrupts peer copies.
+# Therefore: load P2P params only on the 128G kernel, STOCK params on every other
+# kernel. This keeps the 32G rollback kernel safe even though P2P is configured.
+#
+# Installed via /etc/modprobe.d/cmp-nvidia-load.conf:
+#   install nvidia /usr/local/sbin/nvidia-load-hook
+# --ignore-install avoids recursing into this hook. The base SM-speed + 80GiB geometry
+# (cmp_a100_ss=1 cmp_lmr=0x28b) is kept on every kernel.
+K="$(uname -r)"
+BASE="cmp_a100_ss=1 cmp_lmr=0x28b"
+if [[ "$K" == *z2p128g* ]]; then
+  REG="RmForceEnableGen2=1;RMPcieLinkSpeed=0x5;RMForceStaticBar1=1;RMPcieP2PType=1"
+  logger -t nvidia-load-hook "128G kernel $K: loading nvidia with P2P (cmp_p2p=1 + static BAR1)"
+  exec /sbin/modprobe --ignore-install nvidia $BASE cmp_p2p=1 NVreg_RegistryDwords="$REG"
+else
+  REG="RmForceEnableGen2=1;RMPcieLinkSpeed=0x5"
+  logger -t nvidia-load-hook "kernel $K (not 128G): loading nvidia STOCK (no P2P, no static BAR1)"
+  exec /sbin/modprobe --ignore-install nvidia $BASE NVreg_RegistryDwords="$REG"
+fi

@@ -46,10 +46,12 @@ cmpunlocker/                     driver working tree (= /root/cmpunlocker-0.5 on
   driver/build.sh                module build (80gb profile by default)
   common/constants.yaml          memory profiles; the read-constants.py validator depends on it
   LOCAL-CHANGES.md               how this tree differs from upstream v0.5
-kernel/                          patches for the Proxmox kernel (z2p) and a Makefile fix
+kernel/                          patches for the Proxmox kernel (z2p: 9901, 9902 at 32 GB; 9902 at 128 GB — the P2P kernel)
+                                 and a Makefile fix, the 128 GB kernel's build and install scripts
 host/                            what lives on the host: services, boot scripts, modprobe.d
   HOST-README.md                 host operations documentation: history, traps, upgrades
 a100/                            tools used to find and fix the SM speed of the A100 card
+p2p-trial/                       the P2P probes: the 32 GB attempts, the 128 GB one, the bandwidth test; RESULT.md
 bench/gpubench.py                SM throughput measurement per card
 bench/pciebench.py               PCIe bandwidth per card (not yet run on the rig)
 docs/
@@ -88,6 +90,17 @@ The short version; details in [docs/rig-and-history.md](docs/rig-and-history.md)
    `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE` register, and 64 GiB was written there following the profile
    for unburned cards. Parameter `cmp_lmr=0x28b` (80 GiB, like a real A100) + a full-size pattern
    memory test. Details in [docs/memory-80g-cmp.md](docs/memory-80g-cmp.md).
+10. **P2P between the cards (2026-12-20).** It takes three things at once: a BIOS mod that
+   widens the MMIO window to 1 TiB, a kernel whose quirk `9902` sizes BAR1 at **128 GB** instead of
+   32 (`7.0.14-32-z2p128g-pve`), and the module loaded with `cmp_p2p=1` **together with** static BAR1
+   (`RMForceStaticBar1=1`, `RMPcieP2PType=1`). With less it does not merely fail: static BAR1 on a
+   32 GB kernel hangs the GSP boot (`0x65`), and `cmp_p2p=1` without static BAR1 advertises P2P but
+   corrupts peer copies. So the load is conditional — `host/nvidia-load-hook` gives the P2P keys only
+   to a `*z2p128g*` kernel and stock parameters to every other one, which keeps the 32 GB rollback
+   kernel safe. Result at Gen3 x16: `nvidia-smi topo -p2p r` OK in all six directions, every peer copy
+   correct, 10.2–13.2 GB/s a pair (1.6 GB/s at Gen2). Plan and rollback:
+   [kernel/KERNEL-128G-PLAN.md](kernel/KERNEL-128G-PLAN.md); the probes and their story:
+   [p2p-trial/RESULT.md](p2p-trial/RESULT.md).
 
 ## How it boots
 
@@ -170,8 +183,10 @@ inside a CUDA container; stop vLLM for the test).
   the lanes of its edge connector; only lanes 0–7 work. Proven by swapping cards (2026-11-27/28): in
   a slot where a CMP always trains x16 this card gives x4, and the CMP in its slot gives x16. The fix
   is soldering, not software.
-* P2P between the cards does not work on this hardware (X99 + PLX, NCCL goes through SHM) — the story
-  is in [host/HOST-README.md](host/HOST-README.md).
+* P2P between the cards works only on the 128 GB BAR1 kernel (item 10, since 2026-12-20). Until then
+  it did not work at all (X99 + PLX, NCCL went through SHM) — that story is in
+  [host/HOST-README.md](host/HOST-README.md). Never load `cmp_p2p=1` on a 32 GB kernel: without
+  static BAR1 it corrupts peer copies, with it the GSP boot hangs.
 
 ## License and credits
 
@@ -182,7 +197,7 @@ GPL-2.0 (see `LICENSE`), the same as the base project.
 | Source | What was taken | Where it lives |
 |---|---|---|
 | [amoghmunikote/cmpunlocker](https://github.com/amoghmunikote/cmpunlocker) **v0.5** (tag `v0.5`, commit `17535a0`) | The entire driver tree: the PLM unlock through the SEC2 bootloader, the SS0/SS1 SM-speed write, memory geometry, PCIe Gen2 retrain, ECC, BAR1, JTAG, VFIO passthrough tools, the installer. Everything not listed in [cmpunlocker/LOCAL-CHANGES.md](cmpunlocker/LOCAL-CHANGES.md) is byte-identical to upstream. | `cmpunlocker/` |
-| [bayley/cmpunlocker](https://github.com/bayley/cmpunlocker) | The BAR1 P2P patches `0011`, `0013`, `0015`, taken as is (byte-identical). They build, but P2P does not work on this hardware. | `cmpunlocker/driver/patches/` (copies in `p2p-parked/`) |
+| [bayley/cmpunlocker](https://github.com/bayley/cmpunlocker) | The BAR1 P2P patches `0011`, `0013`, `0015`, taken as is (byte-identical). They build; with the 128 GB BAR1 kernel and the conditional load they give working P2P (since 2026-12-20, item 10). | `cmpunlocker/driver/patches/` (copies in `p2p-parked/`) |
 | [scrameta/cmpunlocker_fused](https://github.com/scrameta/cmpunlocker_fused) | The idea of the volatile retrain and of native P2P; `host/gen3_retrain.py` repeats the register sequence of its probe-time retrain patch with the Gen3 values. The fork itself never worked on these cards (a broken patch, Booter 0x29). | `host/gen3_retrain.py` |
 | [matstatman/gpcprobe](https://github.com/matstatman/gpcprobe) | The reference for fuse scanning: the `OPT_*` registers it reads show which blocks are disabled by SKU segmentation and which are defective. | used for the 2026-11-14 fuse scan |
 | [sayhellotojungle/cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc) | Fuse scanning and burn planning, reading the same `OPT_*` registers. | same; the scan data and burn plans are in [givisok/qwen38-flash-next-170hx-recipe](https://github.com/givisok/qwen38-flash-next-170hx-recipe), `runs/ffcalc-20261114` |
@@ -191,7 +206,9 @@ GPL-2.0 (see `LICENSE`), the same as the base project.
 
 ### Written for this rig
 
-* The kernel patches `9901`/`9902` (BAR1 at 32 GB before bus numbering), the boot script
+* The kernel patches `9901`/`9902` (BAR1 at 32 GB before bus numbering), the 128 GB variant of `9902`
+  with the scripts that build and install that kernel (`kernel/`), the conditional module load
+  `host/nvidia-load-hook`, the P2P probes (`p2p-trial/`), the boot script
   `host/gen3-boot`, the module builder `host/cmpunlocker-kernel-modules` with its hooks.
 * The local changes to the driver tree, listed in
   [cmpunlocker/LOCAL-CHANGES.md](cmpunlocker/LOCAL-CHANGES.md). Among them the A100 SM-speed

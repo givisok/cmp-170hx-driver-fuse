@@ -74,3 +74,17 @@ Target model: **NemoChonk-Nano-95B-A7B-Preview** (ninjas28/Mistral5-vLLM-CMP170H
 TP2). It boots without P2P (NCCL SHM, slower); P2P is for the LL/CE all-reduce speed.
 Decision pending: accept the 128G kernel change for working P2P, or run NemoChonk
 without P2P. `0016` stays on this branch; do NOT enable cmp_p2p without static BAR1.
+
+## Outcome — the 128 GB BAR1 kernel, P2P at Gen3 (2026-12-20 evening)
+- BIOS mod X99EU31 flashed (the MMIO-high aperture is 1 TiB); the trial kernel `7.0.14-32-z2p128g-pve`
+  built (`kernel/build-128g-trial.sh`), installed (`kernel/install-128g-trial.sh`) and booted 19:24 MSK:
+  BAR1 = 128 GB on all three cards, Gen3 x16 on all three.
+- The module for it built with `0016` (`cmp_p2p`):
+  `CMPUNLOCKER_REPO=/root/cmpunlocker-128g-trial/driver cmpunlocker-kernel-modules --kernel 7.0.14-32-z2p128g-pve --force`.
+- The load made conditional (`host/nvidia-load-hook`, wired by `/etc/modprobe.d/cmp-nvidia-load.conf`):
+  the P2P keys only on a `*z2p128g*` kernel, stock parameters on any other — the 32 GB rollback kernel
+  stays safe.
+- Cold boot 19:46 MSK: Gen3 x16 ×3, `cmp_p2p=1`, `topo -p2p r` OK ×6, `BooterLoad status=0x0` ×3.
+  `p2p-trial-128g.sh` and `p2p-bw.py` (256 MiB × 30, all six pairs): every copy MATCH,
+  10.2–13.2 GB/s a pair (the average 11.2; 1.6 at Gen2).
+- The kernel has been the host's running one since then (`uname -r` checked on 2026-12-24).

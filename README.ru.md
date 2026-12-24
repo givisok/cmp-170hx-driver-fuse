@@ -45,10 +45,12 @@ cmpunlocker/                     рабочее дерево драйвера (=
   driver/build.sh                сборка модулей (профиль 80gb по умолчанию)
   common/constants.yaml          профили памяти; от него зависит валидатор read-constants.py
   LOCAL-CHANGES.md               чем это дерево отличается от upstream v0.5
-kernel/                          патчи для ядра Proxmox (z2p) и правка Makefile
+kernel/                          патчи для ядра Proxmox (z2p: 9901, 9902 на 32 GB; 9902 на 128 GB — ядро для P2P)
+                                 и правка Makefile, скрипты сборки и установки ядра 128 GB
 host/                            то, что живёт на хосте: сервисы, скрипты загрузки, modprobe.d
   HOST-README.md                 эксплуатационная документация хоста (история, ловушки, обновления)
 a100/                            инструменты, которыми нашли и починили SM-скорость A100-карты
+p2p-trial/                       пробы P2P: попытки на 32 GB, проба на 128 GB, замер скорости; RESULT.md
 bench/gpubench.py                замер SM-производительности по картам
 bench/pciebench.py               замер пропускной способности PCIe по картам (на хосте не запускался)
 docs/
@@ -84,6 +86,17 @@ docs/
    `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE`, а туда писали 64 ГиБ по профилю для непрожжённых карт.
    Параметр `cmp_lmr=0x28b` (80 ГиБ, как у настоящей A100) + тест памяти паттернами на весь объём.
    Подробно — в [docs/memory-80g-cmp.md](docs/memory-80g-cmp.md).
+10. **P2P между картами (2026-12-20).** Нужны три вещи разом: мод BIOS, расширяющий окно MMIO до
+   1 ТиБ; ядро, чей quirk `9902` размещает BAR1 в **128 GB** вместо 32 (`7.0.14-32-z2p128g-pve`);
+   модуль, загруженный с `cmp_p2p=1` **вместе со** статическим BAR1 (`RMForceStaticBar1=1`,
+   `RMPcieP2PType=1`). Чего-то одного не хватает — и мало не покажется: статический BAR1 на ядре с
+   32 GB вешает загрузку GSP (`0x65`), а `cmp_p2p=1` без статического BAR1 объявляет P2P, но портит
+   копии между картами. Поэтому загрузка условная: `host/nvidia-load-hook` даёт P2P-ключи только
+   ядру `*z2p128g*`, любому другому — стоковые параметры, и откатное ядро с 32 GB остаётся
+   безопасным. Итог на Gen3 x16: `nvidia-smi topo -p2p r` — OK во всех шести направлениях, каждая
+   копия верна, 10.2–13.2 GB/s на пару (1.6 GB/s на Gen2). План и откат —
+   [kernel/KERNEL-128G-PLAN.md](kernel/KERNEL-128G-PLAN.md); пробы и их история —
+   [p2p-trial/RESULT.md](p2p-trial/RESULT.md).
 
 ## Как это загружается
 
@@ -161,8 +174,10 @@ grep -a "link " /var/log/gen3.log                          # скорость и
 * A100-карта работает на **x8**. Это дефект самой карты — AC-конденсаторы на лейнах edge-разъёма;
   работают только лейны 0–7. Проверено перестановкой карт (2026-11-27/28): в слоте, где CMP всегда
   даёт x16, эта карта даёт x4, а CMP в её слоте даёт x16. Лечится только пайкой.
-* P2P между картами не работает на этом железе (X99 + PLX, NCCL ходит через SHM) — история в
-  [host/HOST-README.md](host/HOST-README.md).
+* P2P между картами работает только на ядре с BAR1 128 GB (пункт 10, с 2026-12-20). До этого не
+  работал вовсе (X99 + PLX, NCCL ходил через SHM) — та история в [host/HOST-README.md](host/HOST-README.md).
+  Не загружайте `cmp_p2p=1` на ядре с 32 GB: без статического BAR1 он портит копии между картами,
+  с ним — виснет загрузка GSP.
 
 ## Лицензия и благодарности
 
@@ -173,7 +188,7 @@ GPL-2.0 (см. `LICENSE`), как у базового проекта.
 | Источник | Что взято | Где лежит |
 |---|---|---|
 | [amoghmunikote/cmpunlocker](https://github.com/amoghmunikote/cmpunlocker) **v0.5** (тег `v0.5`, коммит `17535a0`) | Всё дерево драйвера: открытие PLM через SEC2-загрузчик, запись SS0/SS1 (SM-скорость), геометрия памяти, Gen2-ретрейн, ECC, BAR1, JTAG, инструменты VFIO-пасстру, установщик. Всё, что не перечислено в [cmpunlocker/LOCAL-CHANGES.md](cmpunlocker/LOCAL-CHANGES.md), — байт-в-байт как в upstream. | `cmpunlocker/` |
-| [bayley/cmpunlocker](https://github.com/bayley/cmpunlocker) | Патчи BAR1-P2P `0011`, `0013`, `0015` — как есть, байт-в-байт. Собираются, но на этом железе P2P не работает. | `cmpunlocker/driver/patches/` (копии в `p2p-parked/`) |
+| [bayley/cmpunlocker](https://github.com/bayley/cmpunlocker) | Патчи BAR1-P2P `0011`, `0013`, `0015` — как есть, байт-в-байт. Собираются; с ядром BAR1 128 GB и условной загрузкой дают рабочее P2P (с 2026-12-20, пункт 10). | `cmpunlocker/driver/patches/` (копии в `p2p-parked/`) |
 | [scrameta/cmpunlocker_fused](https://github.com/scrameta/cmpunlocker_fused) | Идея volatile-ретрейна и нативного P2P; `host/gen3_retrain.py` повторяет регистровую последовательность его патча ретрейна при probe со значениями Gen3. Сам форк на этих картах не заработал (кривой патч, Booter 0x29). | `host/gen3_retrain.py` |
 | [matstatman/gpcprobe](https://github.com/matstatman/gpcprobe) | Эталон сканирования фьюзов: регистры `OPT_*`, по которым видно, какие блоки выключены SKU-сегментацией, а какие дефектны. | использовались при скане фьюзов 2026-11-14 |
 | [sayhellotojungle/cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc) | Сканирование фьюзов и планирование прожига — те же регистры `OPT_*`. | то же; данные скана и планы прожига — в [givisok/qwen38-flash-next-170hx-recipe](https://github.com/givisok/qwen38-flash-next-170hx-recipe), `runs/ffcalc-20261114` |
@@ -182,7 +197,9 @@ GPL-2.0 (см. `LICENSE`), как у базового проекта.
 
 ### Написано на этом стенде
 
-* Патчи ядра `9901`/`9902` (BAR1 в 32 GB до нумерации шины), загрузочный скрипт `host/gen3-boot`,
+* Патчи ядра `9901`/`9902` (BAR1 в 32 GB до нумерации шины), вариант `9902` на 128 GB и скрипты сборки
+  и установки этого ядра (`kernel/`), условная загрузка модуля `host/nvidia-load-hook`, пробы P2P
+  (`p2p-trial/`), загрузочный скрипт `host/gen3-boot`,
   билдер модулей `host/cmpunlocker-kernel-modules` с его хуками.
 * Локальные правки дерева драйвера — список в
   [cmpunlocker/LOCAL-CHANGES.md](cmpunlocker/LOCAL-CHANGES.md). В том числе разблокировка
