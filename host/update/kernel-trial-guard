@@ -1,5 +1,6 @@
 #!/bin/bash
-# kernel-trial-guard - dead man's switch for the first boot of a new z2p kernel.
+# kernel-trial-guard - dead man's switch for the first boot of a new kernel of the family
+# (-z2p128g: 128 GB BAR1 quirk and P2P; the older -z2p kernels: 32 GB quirk).
 #
 # The box has no console (no VGA card), and GRUB's own 00_header declares the environment
 # block unwritable on LVM ("GRUB lacks write support for lvm"), so a one-shot "boot the new
@@ -7,7 +8,7 @@
 # This guard covers the case "the new kernel came up, but nobody confirmed it":
 # if the trial kernel is running TIMER minutes after boot and the marker file is absent,
 # the trial kernel and the stock kernel of the same release are moved out of /boot into
-# HIDE (nothing deleted) so the previous z2p kernel becomes the GRUB default again, and
+# HIDE (nothing deleted) so the previous kernel of the family becomes the GRUB default again, and
 # the host is rebooted. They have to leave /boot entirely: 10_linux lists every
 # /boot/vmlinuz-* whatever the suffix, so a mere rename keeps the kernel in the menu
 # (checked 2026-11-29).
@@ -26,7 +27,9 @@
 # stops re-staging that kernel until somebody removes the flag.
 #
 # A kernel that hangs before systemd is up cannot be handled from inside the box at all;
-# for that case the previous z2p kernel stays in the GRUB menu.
+# for that case the previous kernel of the family stays in the GRUB menu. host-update keeps
+# the 32 GB -z2p kernels out of the menu once a -z2p128g one is ready (they sort above it and
+# would boot first, without P2P); /boot/.trial-hidden holds their vmlinuz.
 # HOST_UPDATE_BOOT / HOST_UPDATE_LIBMOD / HOST_UPDATE_ETC relocate the host paths for the
 # offline test harness.
 set -u

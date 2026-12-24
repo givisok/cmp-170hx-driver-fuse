@@ -1,7 +1,8 @@
 #!/bin/bash
-# Pre-reboot gate for a new z2p kernel. Prints PASS/FAIL per check, exit 1 on any FAIL.
+# Pre-reboot gate for a new kernel of the family (-z2p128g since 2026-12-20: 128 GB BAR1 quirk and
+# P2P; the older -z2p twins carry the 32 GB quirk). Prints PASS/FAIL per check, exit 1 on any FAIL.
 #
-#   prereboot-gate.sh <new-kver> [old-kver]        e.g. prereboot-gate.sh 7.0.14-31-z2p-pve 7.0.14-29-z2p-pve
+#   prereboot-gate.sh <new-kver> [old-kver]        e.g. prereboot-gate.sh 7.0.14-36-z2p128g-pve 7.0.14-32-z2p128g-pve
 #
 # Read-only apart from reports under $WORK (default /root/upgrade-current). Checks that
 # compare against reference files skip when the file is absent; to get them, put into $WORK
@@ -13,9 +14,11 @@
 # HOST_UPDATE_BOOT / HOST_UPDATE_LIBMOD / HOST_UPDATE_ETC / HOST_UPDATE_PROC_DRIVER_NVIDIA
 # relocate the host paths; they exist for the offline test harness only.
 set -u
-NEW=${1:?new kernel version, e.g. 7.0.14-31-z2p-pve}
+NEW=${1:?new kernel version, e.g. 7.0.14-36-z2p128g-pve}
 OLD=${2:-$(uname -r)}
-STOCK=${NEW/-z2p-pve/-pve}
+STOCK=${NEW/-z2p128g-pve/-pve}
+STOCK=${STOCK/-z2p-pve/-pve}
+P2P=0; case "$NEW" in *-z2p128g-pve) P2P=1 ;; esac      # on such a kernel P2P must be complete: module, hook, parameters
 MAJMIN=$(echo "$NEW" | cut -d. -f1,2)
 BOOT=${HOST_UPDATE_BOOT:-/boot}
 LIBMOD=${HOST_UPDATE_LIBMOD:-/lib/modules}
@@ -23,6 +26,8 @@ ETC=${HOST_UPDATE_ETC:-/etc}
 NVIDIA_VERSION_FILE=${HOST_UPDATE_PROC_DRIVER_NVIDIA:-${HOST_UPDATE_PROC:-/proc}/driver/nvidia/version}
 GUARD_TIMER=${GUARD_TIMER:-kernel-trial-guard.timer}
 GUARD_BIN=${HOST_UPDATE_GUARD_BIN:-/usr/local/sbin/kernel-trial-guard}
+HOOK_BIN=${HOST_UPDATE_HOOK_BIN:-/usr/local/sbin/nvidia-load-hook}
+HOOK_CONF=cmp-nvidia-load.conf          # in $ETC/modprobe.d: hands the load of nvidia to the hook
 D=${WORK:-/root/upgrade-current}
 fail=0
 ok()  { printf 'PASS  %s\n' "$*"; }
@@ -54,6 +59,10 @@ done
 nparams=$(modinfo -k "$NEW" -p nvidia 2>/dev/null) || nparams=""
 [[ $nparams == *"cmp_a100_ss:"* ]] && ok "nvidia.ko carries cmp_a100_ss (SS0/SS1 switch)" || bad "nvidia.ko has no cmp_a100_ss parameter"
 [[ $nparams == *"cmp_lmr:"* ]] && ok "nvidia.ko carries cmp_lmr" || bad "nvidia.ko has no cmp_lmr parameter"
+if [ "$P2P" = 1 ]; then
+    [[ $nparams == *"cmp_p2p:"* ]] && ok "nvidia.ko carries cmp_p2p (patch 0016 of the module tree)" \
+        || bad "nvidia.ko has no cmp_p2p parameter: $NEW is a 128 GB kernel and would come up without P2P - put patch 0016 into the module tree and build its modules again"
+fi
 res=$(modinfo -k "$NEW" -n nvidia 2>/dev/null)
 [ "$res" = "$md/nvidia.ko" ] && ok "modprobe would load $res" || bad "modprobe would load '${res:-nothing}'"
 ver=$(modinfo -k "$NEW" -F version nvidia 2>/dev/null)
@@ -112,6 +121,9 @@ echo "### 6. boot loader"
 grub_cfg="$BOOT/grub/grub.cfg"
 first=$(awk '/^menuentry .Proxmox VE GNU\/Linux. --class/,/^\}/ { if (match($0, /vmlinuz-[^ ]*/)) { print substr($0, RSTART, RLENGTH); exit } }' "$grub_cfg" 2>/dev/null)
 [ "$first" = "vmlinuz-$NEW" ] && ok "GRUB default entry boots $first" || bad "GRUB default entry boots '${first:-nothing}'"
+if [ -r "$ETC/default/grub" ] && grep -q '^GRUB_TOP_LEVEL=' "$ETC/default/grub"; then
+    bad "/etc/default/grub pins GRUB_TOP_LEVEL=$(sed -n -e 's/^GRUB_TOP_LEVEL=//' -e 's/^"//' -e 's/"$//p' "$ETC/default/grub" | head -1): the first menu entry is that kernel whatever is installed - take the pin out (the engine keeps a 32 GB -z2p kernel out of the menu itself)"
+fi
 grep -q "vmlinuz-$OLD" "$grub_cfg" 2>/dev/null && ok "fallback $OLD is in the menu" || bad "fallback $OLD is NOT in the menu"
 genv=$(grub-editenv list 2>/dev/null) || genv=""
 [[ $genv == *"saved_entry=0"* ]] && ok "grubenv saved_entry=0 (first entry)" || bad "grubenv: $(printf '%s' "$genv" | tr '\n' ' ')"
@@ -146,7 +158,26 @@ if [[ $bd == *" installed" ]]; then bad "proxmox-kernel-$MAJMIN-build-deps still
 else ok "build-deps metapackage not installed"; fi
 
 echo "### 9. driver options and containers"
-grep -q '^options nvidia cmp_a100_ss=1 cmp_lmr=0x28b' "$ETC/modprobe.d/cmpunlocker-a100-ss.conf" && ok "modprobe.d: options nvidia cmp_a100_ss=1 cmp_lmr=0x28b" || bad "modprobe.d: SS0/SS1 + LMR options line missing or changed"
+if [ -s "$ETC/modprobe.d/$HOOK_CONF" ]; then
+    # since 2026-12-20 the parameters come from the load hook: P2P keys on a *z2p128g* kernel only
+    grep -q '^install nvidia /usr/local/sbin/nvidia-load-hook' "$ETC/modprobe.d/$HOOK_CONF" \
+        && ok "modprobe.d: nvidia is loaded through /usr/local/sbin/nvidia-load-hook" || bad "modprobe.d: $HOOK_CONF does not hand nvidia to /usr/local/sbin/nvidia-load-hook"
+    if [ -x "$HOOK_BIN" ] && bash -n "$HOOK_BIN"; then ok "nvidia-load-hook syntax ok"; else bad "nvidia-load-hook missing or broken ($HOOK_BIN)"; fi
+    if grep -q 'z2p128g' "$HOOK_BIN" 2>/dev/null && grep -q 'cmp_p2p=1' "$HOOK_BIN" 2>/dev/null && grep -q 'RMForceStaticBar1=1' "$HOOK_BIN" 2>/dev/null; then
+        ok "nvidia-load-hook: P2P keys for a *z2p128g* kernel, and for that one only"
+    else bad "nvidia-load-hook does not carry the P2P branch (z2p128g, cmp_p2p=1, RMForceStaticBar1=1)"; fi
+    hook_params=$("$HOOK_BIN" --print "$NEW" 2>/dev/null) || hook_params=""
+    if [ -n "$hook_params" ]; then
+        [[ $hook_params == *"cmp_a100_ss=1 cmp_lmr=0x28b"* ]] && ok "nvidia-load-hook gives cmp_a100_ss=1 cmp_lmr=0x28b on every kernel" || bad "nvidia-load-hook: cmp_a100_ss=1 cmp_lmr=0x28b not on every kernel"
+        if [ "$P2P" = 1 ]; then
+            [[ $hook_params == *"cmp_p2p=1"* && $hook_params == *"RMForceStaticBar1=1"* ]] && ok "nvidia-load-hook would load nvidia.ko of $NEW with P2P" \
+                || bad "nvidia-load-hook would load $NEW without P2P: its nvidia.ko has no cmp_p2p (patch 0016 missing from the module tree)"
+        fi
+    else skip "nvidia-load-hook --print (an older hook: the text checks above stand)"; fi
+else
+    grep -q '^options nvidia cmp_a100_ss=1 cmp_lmr=0x28b' "$ETC/modprobe.d/cmpunlocker-a100-ss.conf" && ok "modprobe.d: options nvidia cmp_a100_ss=1 cmp_lmr=0x28b" || bad "modprobe.d: SS0/SS1 + LMR options line missing or changed"
+    [ "$P2P" = 1 ] && bad "$NEW is a 128 GB kernel, but $ETC/modprobe.d/$HOOK_CONF (the load hook) is not installed: P2P would be off after the boot"
+fi
 if have_ref repo-cmpunlocker-a100-ss.conf "cmpunlocker-a100-ss.conf == repo"; then
     cmp -s "$ETC/modprobe.d/cmpunlocker-a100-ss.conf" "$D/repo-cmpunlocker-a100-ss.conf" && ok "cmpunlocker-a100-ss.conf == repo" || bad "cmpunlocker-a100-ss.conf differs from the repo copy"
 fi

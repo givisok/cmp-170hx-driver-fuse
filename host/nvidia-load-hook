@@ -8,18 +8,48 @@
 # Therefore: load P2P params only on the 128G kernel, STOCK params on every other
 # kernel. This keeps the 32G rollback kernel safe even though P2P is configured.
 #
+# cmp_p2p is a parameter of a module built with patch 0016 of the module tree. A module
+# without it ignores the word and comes up with static BAR1 alone - a combination never
+# tried here - so on a 128G kernel such a module gets the STOCK keys: the load the 128G
+# kernel was first booted with (2026-12-20). host-update and the module builder do not
+# let such a module count as complete; this guard is for a kernel put in by hand.
+#
 # Installed via /etc/modprobe.d/cmp-nvidia-load.conf:
 #   install nvidia /usr/local/sbin/nvidia-load-hook
 # --ignore-install avoids recursing into this hook. The base SM-speed + 80GiB geometry
 # (cmp_a100_ss=1 cmp_lmr=0x28b) is kept on every kernel.
+#
+#   nvidia-load-hook --print [kver]   print the modprobe arguments it would use for that
+#                                      kernel (default: the running one) and exit - loads nothing
+# HOST_UPDATE_MODINFO / HOST_UPDATE_MODPROBE relocate the two tools for the offline tests.
+PRINT=0
 K="$(uname -r)"
-BASE="cmp_a100_ss=1 cmp_lmr=0x28b"
-if [[ "$K" == *z2p128g* ]]; then
-  REG="RmForceEnableGen2=1;RMPcieLinkSpeed=0x5;RMForceStaticBar1=1;RMPcieP2PType=1"
-  logger -t nvidia-load-hook "128G kernel $K: loading nvidia with P2P (cmp_p2p=1 + static BAR1)"
-  exec /sbin/modprobe --ignore-install nvidia $BASE cmp_p2p=1 NVreg_RegistryDwords="$REG"
-else
-  REG="RmForceEnableGen2=1;RMPcieLinkSpeed=0x5"
-  logger -t nvidia-load-hook "kernel $K (not 128G): loading nvidia STOCK (no P2P, no static BAR1)"
-  exec /sbin/modprobe --ignore-install nvidia $BASE NVreg_RegistryDwords="$REG"
+if [ "${1:-}" = "--print" ]; then
+    PRINT=1
+    [ -z "${2:-}" ] || K="$2"
 fi
+MODINFO=${HOST_UPDATE_MODINFO:-/sbin/modinfo}
+MODPROBE=${HOST_UPDATE_MODPROBE:-/sbin/modprobe}
+BASE="cmp_a100_ss=1 cmp_lmr=0x28b"
+REG_STOCK="RmForceEnableGen2=1;RMPcieLinkSpeed=0x5"
+REG_P2P="$REG_STOCK;RMForceStaticBar1=1;RMPcieP2PType=1"
+ARGS=($BASE)
+REG="$REG_STOCK"
+if [[ "$K" == *z2p128g* ]]; then
+  if "$MODINFO" -k "$K" -p nvidia 2>/dev/null | grep -q '^cmp_p2p:'; then
+    ARGS+=(cmp_p2p=1)
+    REG="$REG_P2P"
+    why="128G kernel $K: loading nvidia with P2P (cmp_p2p=1 + static BAR1)"
+  else
+    why="128G kernel $K: its nvidia.ko has no cmp_p2p parameter (built without patch 0016) - loading nvidia STOCK: no P2P, no static BAR1"
+  fi
+else
+  why="kernel $K (not 128G): loading nvidia STOCK (no P2P, no static BAR1)"
+fi
+ARGS+=(NVreg_RegistryDwords="$REG")
+if [ "$PRINT" = 1 ]; then
+  printf '%s\n' "${ARGS[*]}"
+  exit 0
+fi
+logger -t nvidia-load-hook "$why"
+exec "$MODPROBE" --ignore-install nvidia "${ARGS[@]}"
