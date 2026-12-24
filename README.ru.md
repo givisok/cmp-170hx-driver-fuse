@@ -10,29 +10,43 @@
 > текста не будет — это другая, намного более скромная конфигурация (64 GiB, 74 SM, Gen2).
 
 Патченный драйвер NVIDIA и загрузочные фиксы для стенда из **3× NVIDIA CMP 170HX (GA100)** после
-коммерческого прожига OTP-фьюзов: 80 GiB HBM2e на каждой карте, 106–112 SM, PCIe Gen3 и полная
-SM-производительность — включая карту, которую прожгли/перестращили под **A100 PCIe 80GB**.
+коммерческого прожига OTP-фьюзов: 80 GiB HBM2e на каждой карте, 106–112 SM, PCIe Gen3 x16, полная
+SM-производительность и **P2P между картами через BAR1** (с 2026-12-20).
 
-Всё, что здесь лежит, работает на хосте Proxmox прямо сейчас (2026-11-29): nvidia-open
+Всё, что здесь лежит, работает на хосте Proxmox прямо сейчас (2026-12-24): nvidia-open
 **615.71.09** + модули из [amoghmunikote/cmpunlocker v0.5](https://github.com/amoghmunikote/cmpunlocker)
-с локальными патчами и ядро `7.0.14-31-z2p-pve` собственной сборки (с 2026-11-30 пересобирается
-и ставится автоматически — `host/update/`).
+с локальными патчами и ядро `7.0.14-32-z2p128g-pve` собственной сборки — то же ядро `-z2p`, но с
+quirk'ом BAR1 на 128 GB вместо 32 GB: столько нужно для P2P. Обновления ядра были автоматическими
+с 2026-11-30 (`host/update/`) и **приостановлены с 2026-12-20** (см. «Что осталось»).
 
 ## Итог
 
+Прочитано с хоста 2026-12-24 (`nvidia-smi`, `lspci`, `nvidia-smi topo -p2p r`, журнал gen3).
+Число SM и matmul — измерения 2026-11-29 (две «заводские» карты x16) и 2026-12-04 (третья карта,
+уже по пути CMP).
+
 | | GPU0 — `05:00.0` | GPU1 — `06:00.0` | GPU2 — `09:00.0` |
 |---|---|---|---|
-| Стряп | CMP 170HX (`10de:20c2`) | CMP 170HX (`10de:20c2`) | **A100 PCIe 80GB** (`10de:20b5`) |
+| Карта | CMP 170HX (`10de:20c2`) | CMP 170HX (`10de:20c2`) | CMP 170HX (`10de:20c2`) |
 | UUID | `GPU-2f74a495…` | `GPU-295351c7…` | `GPU-ec614963…` |
-| Память (nvidia-smi / CUDA) | 81920 MiB / 79 GiB | 81920 MiB / 79 GiB | 81920 MiB / 79 GiB |
-| SM | 112 | 106 | 106 |
-| PCIe | Gen3 x16 | Gen3 x16 | Gen3 x8 (LnkCap x16) |
-| Макс. SM-клок / лимит мощности | 1695 MHz / 250 W | 1695 MHz / 250 W | 1410 MHz / 300 W |
-| matmul 8192² fp16 | ~212 TFLOPS | ~214 TFLOPS | **~214 TFLOPS** |
+| Память (nvidia-smi / CUDA) | 81920 MiB / 79 ГиБ | 81920 MiB / 79 ГиБ | 81920 MiB / 79 ГиБ |
+| SM | 112 | 106 | 110 |
+| PCIe | Gen3 x16 | Gen3 x16 | Gen3 x16 |
+| Макс. SM-клок / лимит мощности | 1695 MHz / 250 W | 1695 MHz / 250 W | 1695 MHz / 250 W |
+| matmul 8192² fp16 | ~212 TFLOPS | ~214 TFLOPS | ~212 TFLOPS |
+| BAR1 | 128 GB | 128 GB | 128 GB |
+| P2P с | GPU1, GPU2: OK | GPU0, GPU2: OK | GPU0, GPU1: OK |
 
-GPU2 до фикса считала в **23 раза медленнее** (9.2 TFLOPS, matmul 119 мс вместо 5.1 мс), и модель
-на конвейере PP=3 постоянно ждала именно этот рэнк. А на CMP-паре программа могла занять
-только 63 ГиБ из 80. После двух фиксов все три карты одинаковые: ~214 TFLOPS и 79 ГиБ.
+До всего этого: третья карта, пока носила VBIOS от A100, считала в **23 раза медленнее** (9.2 TFLOPS,
+matmul 8192² за 119 мс вместо 5.1 мс) и работала на x8; на CMP-паре программа могла занять только
+63 ГиБ из 80; P2P не работал вовсе. Теперь все три карты одинаковые (~212 TFLOPS, 79 ГиБ, Gen3 x16)
+и видят друг друга: каждая копия между картами верна, 10.2–13.2 GB/s на пару.
+
+Две вещи здесь не то, чем кажутся. Около 2.5 минут после включения `nvidia-smi` показывает **Gen2**
+на всех трёх картах: CMP-карты перечисляются на Gen1, драйвер тренирует Gen2, а `gen3.service`
+перетренировывает их на Gen3 — это не неисправность. И CUDA нумерует три одинаковые карты по числу
+SM (`cuda[0]` — карта на 112 SM, `cuda[1]` — на 110, `cuda[2]` — на 106), а не по слотам: для
+любого замера по картам ставьте `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
 
 ## Что здесь лежит
 
@@ -49,6 +63,7 @@ kernel/                          патчи для ядра Proxmox (z2p: 9901, 
                                  и правка Makefile, скрипты сборки и установки ядра 128 GB
 host/                            то, что живёт на хосте: сервисы, скрипты загрузки, modprobe.d
   HOST-README.md                 эксплуатационная документация хоста (история, ловушки, обновления)
+  nvidia-load-hook              условная загрузка модуля: P2P-ключи только на ядре *z2p128g*
 a100/                            инструменты, которыми нашли и починили SM-скорость A100-карты
 p2p-trial/                       пробы P2P: попытки на 32 GB, проба на 128 GB, замер скорости; RESULT.md
 bench/gpubench.py                замер SM-производительности по картам
@@ -86,7 +101,13 @@ docs/
    `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE`, а туда писали 64 ГиБ по профилю для непрожжённых карт.
    Параметр `cmp_lmr=0x28b` (80 ГиБ, как у настоящей A100) + тест памяти паттернами на весь объём.
    Подробно — в [docs/memory-80g-cmp.md](docs/memory-80g-cmp.md).
-10. **P2P между картами (2026-12-20).** Нужны три вещи разом: мод BIOS, расширяющий окно MMIO до
+10. **Третья карта снова CMP (2026-12-04).** Перестращенная под A100 карта работала на x8 — дефект
+   самой карты: AC-конденсаторы на лейнах её edge-разъёма (доказано перестановкой карт 27–28.11:
+   x4 в слоте, где CMP даёт x16). Недостающие перепаяны, и карта получила назад свой VBIOS от
+   CMP 170HX: все три карты снова `10de:20c2`, карта работает на Gen3 x16 (11.85/13.07 GB/s
+   хост↔карта, побитно верно), а по пути CMP у неё 110 SM (106 было по пути A100), 79 ГиБ,
+   212 TFLOPS. `cmp_a100_ss=1` остаётся в параметрах модуля — в спячке.
+11. **P2P между картами (2026-12-20).** Нужны три вещи разом: мод BIOS, расширяющий окно MMIO до
    1 ТиБ; ядро, чей quirk `9902` размещает BAR1 в **128 GB** вместо 32 (`7.0.14-32-z2p128g-pve`);
    модуль, загруженный с `cmp_p2p=1` **вместе со** статическим BAR1 (`RMForceStaticBar1=1`,
    `RMPcieP2PType=1`). Чего-то одного не хватает — и мало не покажется: статический BAR1 на ядре с
@@ -103,21 +124,27 @@ docs/
 Карты ищутся по device id, поэтому их можно ставить в любые слоты.
 
 ```
-BIOS (Above 4G Decoding = Enabled)
- └─ ядро 7.0.14-31-z2p-pve
-     ├─ quirk 9902: BAR1 CMP-карт → 32 GB до нумерации шины       (для A100-карты не срабатывает: BIOS
-     │                                                             оставляет её BAR0 неназначенным)
-     ├─ modprobe nvidia  (options nvidia cmp_a100_ss=1 cmp_lmr=0x28b)
-     │    ├─ CMP-карты: полный цикл cmpunlocker (PLM, SS0/SS1, CFG1/LMR=80 GiB, SM-RECONFIG, PCIe)
-     │    └─ A100-карта: не проходит первый probe — BIOS не назначил её BAR'ы
+BIOS (X99-E WS, мод X99EU31: окно MMIO-high 1 ТиБ — вмещает 3 × 128 GB BAR1;
+      Above 4G Decoding = Enabled)
+ └─ ядро 7.0.14-32-z2p128g-pve       (закреплено первым в GRUB через GRUB_TOP_LEVEL: без пина
+     │                               `sort -V` ставит его ниже `-z2p`)
+     ├─ quirk 9902: BAR1 CMP-карт → 128 GB до нумерации шины
+     ├─ modprobe nvidia → /usr/local/sbin/nvidia-load-hook      (cmp-nvidia-load.conf)
+     │    ├─ ядро *z2p128g*: cmp_a100_ss=1 cmp_lmr=0x28b cmp_p2p=1
+     │    │                   + RMForceStaticBar1=1 RMPcieP2PType=1 (и ключи реестра Gen3)
+     │    └─ любое другое ядро: то же без cmp_p2p и ключей статического BAR1
+     │                        → откатное ядро 32 GB остаётся безопасным
+     │    каждая карта: полный цикл cmpunlocker (PLM, SS0/SS1, CFG1/LMR=80 GiB, SM-RECONFIG,
+     │    PCIe → Gen2)
      └─ gen3.service → /usr/local/sbin/gen3-boot
-          1. A100-карта: REBAR 128G → 32G (setpci 0xbc0) + remove/rescan
-             → probe → путь cmp_a100_ss (PLM → restore WPR2 → SS0/SS1 → GSP)
-          1a. карта так и без драйвера → перечисляется её плата PLX
-              (окна мостов гасятся, корневой порт удаляется, rescan — и ядро распланировывает окна
-               заново; иначе 32-битное окно платы попадает внутрь диапазона MMCONFIG)
-          2. ждёт все 3 карты → Gen3-ретрейн CMP-карт (/root/gen3_retrain.py)
-          3. перезапуск CT 101 (vLLM), чтобы перемонтировались /dev/nvidia*
+          1. здесь карту 10de:20b5 ждал бы её REBAR-фикс (с 2026-12-04 такой карты нет — шаг
+             пропускается)
+          2. карта так и без драйвера → перечисляется её плата PLX
+             (окна мостов гасятся, корневой порт удаляется, rescan — и ядро распланировывает окна
+              заново; иначе 32-битное окно платы попадает внутрь диапазона MMCONFIG)
+          3. ждёт, пока драйвер закончит со всеми тремя картами → Gen3-ретрейн всех трёх
+             (/root/gen3_retrain.py)
+          4. перезапуск CT 101 (контейнер LLM), чтобы перемонтировались /dev/nvidia*
 ```
 
 ## Воспроизведение
@@ -125,38 +152,67 @@ BIOS (Above 4G Decoding = Enabled)
 Скрипты и пути рассчитаны на раскладку upstream: драйвер в `/root/cmpunlocker-0.5`, инструменты в
 `/root/a100-work`. Порядок на такой же машине:
 
-1. **Ядро.** Патчи из `kernel/` в `patches/kernel/` исходников pve-kernel, `KREL_EXTRA=-z2p`,
-   сборка `.deb` — процедура и ловушки в [host/HOST-README.md](host/HOST-README.md).
-2. **Модули.** Дерево `cmpunlocker/` → `/root/cmpunlocker-0.5` (юзерспейс — NVIDIA .run той же
+1. **BIOS.** Окно MMIO-high должно вместить 3 × 128 GB BAR1 и ещё оставить запас: на этой плате
+   (ASUS X99-E WS/USB 3.1) для этого понадобился мод X99EU31 (1 ТиБ; было 256 GB), прошитый через
+   USB Flashback. Above 4G Decoding = Enabled.
+2. **Ядро.** Патчи из `kernel/` в `patches/kernel/` исходников pve-kernel: `9901` и `9902` на
+   **128 GB** вместо варианта на 32 GB. `kernel/build-128g-trial.sh` собирает его с
+   `KREL_EXTRA=-z2p128g` — отдельная запись в GRUB, а текущее ядро `-z2p` остаётся установленным как
+   откатное; `kernel/install-128g-trial.sh` ставит его без перезагрузки. Затем
+   `GRUB_TOP_LEVEL="/boot/vmlinuz-<версия>-z2p128g-pve"` в `/etc/default/grub` и `update-grub`.
+   План, предзагрузочный гейт и откат — [kernel/KERNEL-128G-PLAN.md](kernel/KERNEL-128G-PLAN.md).
+3. **Модули.** Дерево `cmpunlocker/` → `/root/cmpunlocker-0.5` (юзерспейс — NVIDIA .run той же
    версии), затем
    `cp host/cmpunlocker-kernel-modules /usr/local/sbin/ && /usr/local/sbin/cmpunlocker-kernel-modules --kernel "$(uname -r)" --force`
-   — соберёт модули под текущее ядро, не трогая работающий драйвер. Хук `host/kernel-postinst/`
-   и `host/systemd/cmpunlocker-modules.{service,timer}` делают то же под новые ядра.
-3. **Опции модуля.** `cp host/modprobe.d/cmpunlocker-a100-ss.conf /etc/modprobe.d/`:
-   `cmp_a100_ss=1` (SM-скорость A100-карты) и `cmp_lmr=0x28b` (80 ГиБ на CMP-картах после прожига;
-   для непрожжённых карт `cmp_lmr` не нужен — у них реально 64 ГиБ).
-4. **Загрузочные фиксы.** `cp host/gen3_retrain.py /root/`, `cp host/gen3-boot /usr/local/sbin/`,
+   — соберёт модули под текущее ядро, не трогая работающий драйвер. Модули ядра 128 GB
+   **обязаны нести `0016`** (`cmp_p2p`): проверяется через `modinfo -p nvidia | grep cmp_p2p`.
+   Хук `host/kernel-postinst/` и `host/systemd/cmpunlocker-modules.{service,timer}` делают то же
+   под новые ядра.
+4. **Загрузка модуля.** `cp host/nvidia-load-hook /usr/local/sbin/` и
+   `cp host/modprobe.d/cmp-nvidia-load.conf /etc/modprobe.d/`. Два старых файла из
+   `host/modprobe.d/` (`cmp-pcie-gen2.conf`, `cmpunlocker-a100-ss.conf`) лежат в репозитории в том
+   виде, как они на хосте, — строки `options nvidia …` в них закомментированы: параметры модуля
+   задаёт только хук.
+5. **Загрузочные фиксы.** `cp host/gen3_retrain.py /root/`, `cp host/gen3-boot /usr/local/sbin/`,
    `cp host/systemd/gen3.service /etc/systemd/system/ && systemctl enable gen3.service`.
-5. `reboot`.
+6. `reboot` — в ядро 128 GB.
+
+Две ловушки, обе здесь встречались. Автоматический сборщик модулей берёт `/root/cmpunlocker-0.5/driver`,
+где нет `0016`: на этом хосте модули с `cmp_p2p` собраны из второго дерева —
+`CMPUNLOCKER_REPO=/root/cmpunlocker-128g-trial/driver … --force`; после любой сборки модулей читайте
+`modinfo -p nvidia`. И `10_linux` сортирует версии ядер через `sort -V`, а он ставит `-z2p128g`
+ниже `-z2p`: без пина `GRUB_TOP_LEVEL` ядро 32 GB снова стало бы загружаться по умолчанию.
 
 ## Проверка после загрузки
 
 ```bash
-cat /sys/module/nvidia/parameters/cmp_a100_ss            # 1
+uname -r                                                   # 7.0.14-32-z2p128g-pve
+journalctl -b -t nvidia-load-hook                          # "128G kernel …: loading nvidia with P2P"
+cat /sys/module/nvidia/parameters/cmp_p2p                 # 1
+cat /sys/module/nvidia/parameters/cmp_lmr                 # 651 (0x28b = 80 GiB)
+for b in 05:00.0 06:00.0 09:00.0; do lspci -vvv -s $b | grep "Region 1"; done
+#  Region 1: Memory at … (64-bit, prefetchable) [size=128G]      на всех трёх
 nvidia-smi --query-gpu=index,name,memory.total,pcie.link.gen.current,pcie.link.width.current --format=csv
-journalctl -b -k | grep -E "GPU2.*(A100|BooterLoad)"
-#  A100 WPR2 restore want=0x1ffffe00/0x00000000 read=0x1ffffe00/0x00000000
-#  A100 SS unlock SS0 0x00000000->0x88888888 SS1 0x00000000->0x00000008
-#  normal BooterLoad status=0x0
-journalctl -b -k | grep -E "POST-WRITE|SEC2_DEBUG_HEAP"       # CMP: LMR=0x28b, publicBytes=0x13d30f0000
+nvidia-smi topo -p2p r                                     # OK в каждой клетке
+journalctl -b -k | grep -E "BooterLoad"                    # normal BooterLoad status=0x0 × 3, без 0x65
+journalctl -b -k | grep -E "POST-WRITE|SEC2_DEBUG_HEAP"     # CMP: LMR=0x28b, publicBytes=0x13d30f0000
 journalctl -b -u gen3.service                              # finished, CT101 rebooted
 grep -a "link " /var/log/gen3.log                          # скорость и ширина линка каждой карты
 ```
 
-Замер SM: `bench/gpubench.py`, память: `a100/memtest.py`, PCIe: `bench/pciebench.py` (torch, внутри
-контейнера с CUDA; на время теста vLLM остановить).
+Проба P2P и замер скорости между картами — `p2p-trial/p2p-trial-128g.sh`, `p2p-trial/p2p-bw.py` —
+сохранены такими, какими выполнялись 2026-12-20: проба выгружает драйвер, поэтому карты должны быть
+свободны, а скрипты останавливают контейнер LLM по имени (см. замечание в «Эксперименты и откат»).
+Ожидаемый результат: `P2P_OK`, каждая копия `MATCH`, 10–13 GB/s на пару. Замер SM:
+`bench/gpubench.py`, память: `a100/memtest.py`, PCIe: `bench/pciebench.py` (torch, внутри контейнера
+с CUDA; на время теста LLM остановить). Для любого замера по картам — `CUDA_DEVICE_ORDER=PCI_BUS_ID`
+и печатать bus id.
 
 ## Эксперименты и откат
+
+Скрипты в `a100/` и `p2p-trial/` останавливают и запускают контейнер LLM под именем, вписанным в
+них, — `qwen-intel`, как контейнер этого рига назывался, когда их писали; перед повторным
+использованием поставьте своё.
 
 * `a100/cmp-reload.sh [параметр=значение …]` — перезагрузка модулей без ребута с любыми параметрами
   (`cmp_lmr=0x28b` и т. п.) и снимок лога загрузки всех карт; vLLM останавливает и запускает обратно сам.
@@ -166,15 +222,26 @@ grep -a "link " /var/log/gen3.log                          # скорость и
 * Патчи `sec2-postbl-plm-ss-cfg.patch`, `booter-verify.patch`, `a100-ss-param.patch` не править
   руками: `a100/mkpatches.py` перегенерирует их из pristine-тарбола, `a100/deploy.py` раскладывает
   и валидирует (`--revert` — назад).
-* Откатить только SM-разблокировку: удалить `/etc/modprobe.d/cmpunlocker-a100-ss.conf`, `reboot` —
-  A100-карта снова грузится стоком (медленная, но рабочая).
+* P2P: `p2p-trial/p2p-trial-128g.sh` грузит модуль под ядро 128 GB с P2P-ключами через `insmod`,
+  проверяет копию между картами и сам возвращается к установленному модулю;
+  `p2p-trial/p2p-bw.py` меряет все шесть пар (копии по 256 MiB, каждая сравнивается).
+  `cmp_p2p=1` **без** статического BAR1 портит копии между картами — так не загружать.
+* Откатить ядро 128 GB: выбрать в GRUB предыдущую запись `-z2p` — оно остаётся установленным, и
+  хук сам загрузит его без P2P-ключей. `kernel-trial-guard` делает то же автоматически, если
+  пробная загрузка не подтверждена за ~20 минут
+  ([kernel/KERNEL-128G-PLAN.md](kernel/KERNEL-128G-PLAN.md)).
+* `cmp_a100_ss=1` в спячке: карты `10de:20b5` с 2026-12-04 нет. Параметр остаётся в хуке;
+  инструменты `a100/` сохранены на случай возвращения перестращенной карты.
 
 ## Что осталось
 
-* A100-карта работает на **x8**. Это дефект самой карты — AC-конденсаторы на лейнах edge-разъёма;
-  работают только лейны 0–7. Проверено перестановкой карт (2026-11-27/28): в слоте, где CMP всегда
-  даёт x16, эта карта даёт x4, а CMP в её слоте даёт x16. Лечится только пайкой.
-* P2P между картами работает только на ядре с BAR1 128 GB (пункт 10, с 2026-12-20). До этого не
+* **Обновления ядра приостановлены.** `host-update.timer` и `host-update-reboot.timer` выключены
+  с 2026-12-20. Автоматическая сборка по-прежнему делает ядро `-z2p` с 32 GB, а её сборщик модулей
+  берёт дерево без `0016`: невнимательное обновление вернулось бы без P2P. Его проба здоровья
+  (`host/update/vllm-health.sh`) тоже осталась от прежнего стека — ключ API она читает из конфига,
+  который был у того стека. Пока quirk на 128 GB и `0016` не станут частью механизма обновления,
+  каждое обновление ядра — руками.
+* P2P между картами работает только на ядре с BAR1 128 GB (пункт 11, с 2026-12-20). До этого не
   работал вовсе (X99 + PLX, NCCL ходил через SHM) — та история в [host/HOST-README.md](host/HOST-README.md).
   Не загружайте `cmp_p2p=1` на ядре с 32 GB: без статического BAR1 он портит копии между картами,
   с ним — виснет загрузка GSP.
@@ -188,7 +255,7 @@ GPL-2.0 (см. `LICENSE`), как у базового проекта.
 | Источник | Что взято | Где лежит |
 |---|---|---|
 | [amoghmunikote/cmpunlocker](https://github.com/amoghmunikote/cmpunlocker) **v0.5** (тег `v0.5`, коммит `17535a0`) | Всё дерево драйвера: открытие PLM через SEC2-загрузчик, запись SS0/SS1 (SM-скорость), геометрия памяти, Gen2-ретрейн, ECC, BAR1, JTAG, инструменты VFIO-пасстру, установщик. Всё, что не перечислено в [cmpunlocker/LOCAL-CHANGES.md](cmpunlocker/LOCAL-CHANGES.md), — байт-в-байт как в upstream. | `cmpunlocker/` |
-| [bayley/cmpunlocker](https://github.com/bayley/cmpunlocker) | Патчи BAR1-P2P `0011`, `0013`, `0015` — как есть, байт-в-байт. Собираются; с ядром BAR1 128 GB и условной загрузкой дают рабочее P2P (с 2026-12-20, пункт 10). | `cmpunlocker/driver/patches/` (копии в `p2p-parked/`) |
+| [bayley/cmpunlocker](https://github.com/bayley/cmpunlocker) | Патчи BAR1-P2P `0011`, `0013`, `0015` — как есть, байт-в-байт. Собираются; с ядром BAR1 128 GB и условной загрузкой дают рабочее P2P (с 2026-12-20, пункт 11). | `cmpunlocker/driver/patches/` (копии в `p2p-parked/`) |
 | [scrameta/cmpunlocker_fused](https://github.com/scrameta/cmpunlocker_fused) | Идея volatile-ретрейна и нативного P2P; `host/gen3_retrain.py` повторяет регистровую последовательность его патча ретрейна при probe со значениями Gen3. Сам форк на этих картах не заработал (кривой патч, Booter 0x29). | `host/gen3_retrain.py` |
 | [matstatman/gpcprobe](https://github.com/matstatman/gpcprobe) | Эталон сканирования фьюзов: регистры `OPT_*`, по которым видно, какие блоки выключены SKU-сегментацией, а какие дефектны. | использовались при скане фьюзов 2026-11-14 |
 | [sayhellotojungle/cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc) | Сканирование фьюзов и планирование прожига — те же регистры `OPT_*`. | то же; данные скана и планы прожига — в [givisok/qwen38-flash-next-170hx-recipe](https://github.com/givisok/qwen38-flash-next-170hx-recipe), `runs/ffcalc-20261114` |
