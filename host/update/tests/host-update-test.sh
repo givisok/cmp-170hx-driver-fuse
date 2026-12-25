@@ -409,6 +409,7 @@ mkbase() {
     : >"$T/dpkg-lock"
     export HOST_UPDATE_DPKG_LOCK=$T/dpkg-lock
     export PATH=$BASE/bin:$ORIG_PATH MIN_FREE_MB=0
+    unset SSH_CONNECTION      # the fake who(1) alone says how many ssh sessions there are; a suite started over ssh (on the host) must not have the engine subtract that session (2026-12-25: 360/1)
     echo 1 >"$T/sys/module/nvidia/parameters/cmp_a100_ss"
     echo 651 >"$T/sys/module/nvidia/parameters/cmp_lmr"
     echo 1 >"$T/sys/module/nvidia/parameters/cmp_p2p"
