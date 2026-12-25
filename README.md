@@ -14,13 +14,14 @@ Patched NVIDIA driver and boot fixes for a rig of **3× NVIDIA CMP 170HX (GA100)
 OTP fuse burn: 80 GiB of HBM2e per card, 106–112 SM, PCIe Gen3 x16, full SM throughput, and **P2P
 between the cards over BAR1** (since 2026-12-20).
 
-Everything here runs on the Proxmox host right now (2026-12-24): nvidia-open **615.71.09** + modules
+Everything here runs on the Proxmox host right now (2026-12-25): nvidia-open **615.71.09** + modules
 from [amoghmunikote/cmpunlocker v0.5](https://github.com/amoghmunikote/cmpunlocker) with local patches,
-and a self-built kernel `7.0.14-32-z2p128g-pve` — the `-z2p` kernel with its BAR1 quirk at 128 GB
-instead of 32 GB, which is what P2P needs. Kernel updates were automatic from 2026-11-30
-(`host/update/`) and are **paused since 2026-12-20**: the engine installed on the host still builds
-the 32 GB twin. The kit in this repository was corrected on 2026-12-24 to build the 128 GB twin
-with P2P and is not installed on the host yet (see "What remains").
+and a self-built kernel `7.0.14-36-z2p128g-pve` — the `-z2p` kernel with its BAR1 quirk at 128 GB
+instead of 32 GB, which is what P2P needs; `7.0.14-32-z2p128g-pve` stays installed as the rollback.
+Kernel updates are automatic again since 2026-12-25 (`host/update/`): the engine builds the 128 GB
+twin with P2P for every new stock release, gates it and reboots in the night window. The pause of
+2026-12-20 … 12-24 and what the first passes found are in
+[docs/host-update-20261225.md](docs/host-update-20261225.md).
 
 ## Result
 
@@ -133,8 +134,8 @@ Cards are looked up by device id, so they can sit in any slot.
 ```
 BIOS (X99-E WS, mod X99EU31: MMIO-high aperture 1 TiB — room for 3 × 128 GB of BAR1;
       Above 4G Decoding = Enabled)
- └─ kernel 7.0.14-32-z2p128g-pve      (pinned first in GRUB by GRUB_TOP_LEVEL: without the
-     │                                pin `sort -V` lists it below `-z2p`)
+ └─ kernel 7.0.14-36-z2p128g-pve      (first in GRUB: host-update keeps a 32 GB -z2p kernel that
+     │                                would sort above it out of the menu; no GRUB_TOP_LEVEL pin)
      ├─ quirk 9902: BAR1 of the CMP cards → 128 GB before bus numbering
      ├─ modprobe nvidia → /usr/local/sbin/nvidia-load-hook      (cmp-nvidia-load.conf)
      │    ├─ kernel *z2p128g*: cmp_a100_ss=1 cmp_lmr=0x28b cmp_p2p=1
@@ -167,6 +168,9 @@ Scripts and paths assume the upstream layout: the driver in `/root/cmpunlocker-0
    `KREL_EXTRA=-z2p128g`, so it is a separate GRUB entry and the current `-z2p` kernel stays
    installed as the rollback; `kernel/install-128g-trial.sh` installs it without rebooting. Then
    `GRUB_TOP_LEVEL="/boot/vmlinuz-<version>-z2p128g-pve"` in `/etc/default/grub` and `update-grub`.
+   That is how the first 128 GB kernel was tried on 2026-12-20. Since 2026-12-25 `host-update` builds
+   the twin for every new release itself and the pin is gone: the engine keeps a 32 GB `-z2p` kernel
+   that would sort above the P2P one out of the menu.
    The plan, the pre-reboot gate and the rollback: [kernel/KERNEL-128G-PLAN.md](kernel/KERNEL-128G-PLAN.md).
 3. **Modules.** The `cmpunlocker/` tree → `/root/cmpunlocker-0.5` (user space: the NVIDIA .run of the
    same version), then
@@ -196,7 +200,7 @@ once that kit is installed on the host ([host/update/README.md](host/update/READ
 ## Checking after boot
 
 ```bash
-uname -r                                                   # 7.0.14-32-z2p128g-pve
+uname -r                                                   # 7.0.14-36-z2p128g-pve
 journalctl -b -t nvidia-load-hook                          # "128G kernel …: loading nvidia with P2P"
 cat /sys/module/nvidia/parameters/cmp_p2p                 # 1
 cat /sys/module/nvidia/parameters/cmp_lmr                 # 651 (0x28b = 80 GiB)
@@ -249,18 +253,17 @@ reuse.
 
 ## What remains
 
-* **Kernel updates are paused until the corrected kit is installed.** `host-update.timer` and
-  `host-update-reboot.timer` are disabled since 2026-12-20. The engine installed on the host still
-  makes the 32 GB `-z2p` kernel, its module builder takes a tree without `0016`, and its health
-  probe serves the previous stack: an unattended update would come back without P2P. The kit in
-  this repository does no more of that (2026-12-24): the twin is `-z2p128g`, built from the kit's
-  own 128 GB patches; a module without `cmp_p2p` never counts as complete; a 32 GB `-z2p` kernel
-  that sorts above the P2P one is kept out of the GRUB menu (so the `GRUB_TOP_LEVEL` pin goes);
-  the gate, the checks after boot and the health probe (`vllm-health.sh`, container
-  `mistral5-nano`) know P2P and the current stack; `install.sh --no-timers` ships the patches, the
-  load hook and `0016` into the module tree; an installed twin is not built again. It is not on
-  the host yet: until it is installed and the first build is confirmed by hand, every kernel
-  update is by hand. The order of the installation is in [host/update/README.md](host/update/README.md).
+* **Kernel updates run unattended again since 2026-12-25**, after four passes of the engine on that
+  day ([docs/host-update-20261225.md](docs/host-update-20261225.md)). The kit now lets go of the
+  drivers the kernel source dropped (`sata_inic162x` since 7.0.14-34, `phy-google-usb` since
+  7.0.14-36) when no device on the bus needs them, and installs the build dependency that
+  pve-kernel's control file leaves out (`pkg-config`). `7.0.14-36-z2p128g-pve` was built, gated,
+  booted and confirmed by `postboot` on 2026-12-25; `host-update.timer` and `host-update-reboot.timer`
+  are on. Still by hand: old kernels (22 packages were purged on 2026-12-25 by the rule "working,
+  one rollback, the current stock" — the engine prunes nothing, and a night pass refuses to start
+  with less than 15 GB free on `/`) and the build tree (`proxmox-kernel-7.0.14`, ~34 GB, which the
+  next build replaces). The kit lives on branch `host-update-p2p`, not merged into `main` yet, and
+  mail from the host still reaches nobody.
 * P2P between the cards works only on the 128 GB BAR1 kernel (item 11, since 2026-12-20). Until then
   it did not work at all (X99 + PLX, NCCL went through SHM) — that story is in
   [host/HOST-README.md](host/HOST-README.md). Never load `cmp_p2p=1` on a 32 GB kernel: without
