@@ -264,6 +264,7 @@ echo "usr/lib/modules/$k/kernel/drivers/ata/ahci.ko"
 echo "usr/lib/modules/$k/kernel/drivers/nvme/host/nvme.ko"
 [ -e "$R/initrd-lacks-vmbus" ] || echo "usr/lib/modules/$k/kernel/drivers/hv/hv_vmbus.ko"
 [ -e "$R/initrd-inic-$k" ] && echo "usr/lib/modules/$k/kernel/drivers/ata/sata_inic162x.ko"   # a kernel of the old source
+[ -e "$R/initrd-phy-$k" ] && echo "usr/lib/modules/$k/kernel/drivers/phy/phy-google-usb.ko"   # a kernel of the source before Ubuntu-7.0.0-58.58
 EOF
     cat >"$BIN/depmod" <<'EOF'
 #!/bin/bash
@@ -1356,7 +1357,7 @@ tree_has_0016=y" "$(B)"
     assert_has "the installer knows --no-timers" "$(bash "$KIT/install.sh" --help)" "--no-timers"
 }
 
-sc_43() {     # the gate: a driver the new kernel's source no longer carries (sata_inic162x since pve-kernel 7.0.14-34)
+sc_43() {     # the gate: drivers the new kernel's source no longer carries (sata_inic162x since pve-kernel 7.0.14-34, phy-google-usb since 7.0.14-36)
     local g=7.0.14-31-z2p128g-pve o=7.0.14-29-z2p128g-pve
     mkdir -p "$T/gate" "$T/sys/bus/pci/devices/0000:02:00.0"
     echo "pci:v0000126Fd00002269sv0000126Fsd00002269bc01sc08i02" >"$T/sys/bus/pci/devices/0000:02:00.0/modalias"   # the NVMe controller
@@ -1365,7 +1366,7 @@ sc_43() {     # the gate: a driver the new kernel's source no longer carries (sa
     GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
     assert_rc "no device for the vanished driver: the gate passes" 0 "$?"
     assert_has "verdict" "$(cat "$T/gate.out")" "GATE: ALL PASS"
-    assert_has "it says what it let go and why" "$(cat "$T/gate.out")" "info  sata_inic162x.ko: the kernel source of $g no longer carries it, and no device on the PCI bus needs it"
+    assert_has "it says what it let go and why" "$(cat "$T/gate.out")" "info  sata_inic162x.ko: the kernel source of $g no longer carries it, and no device on the bus needs it"
     assert_has "the initrd check passes" "$(cat "$T/gate.out")" "PASS  initrd module set: nothing from $o is missing in $g"
     # a device that the vanished driver would bind: not allowed to go
     mkdir -p "$T/sys/bus/pci/devices/0000:0f:00.0"
@@ -1375,15 +1376,36 @@ sc_43() {     # the gate: a driver the new kernel's source no longer carries (sa
     assert_has "it names the device" "$(cat "$T/gate.out")" "INITRD_MAY_GO names it, but device 0000:0f:00.0 needs it"
     assert_has "and the line" "$(cat "$T/gate.out")" "FAIL  in the $o initrd but not in $g:  sata_inic162x.ko"
     rm -rf "$T/sys/bus/pci/devices/0000:0f:00.0"
+    # the Google USB phy of Ubuntu-7.0.0-58.58: aliases for device tree only; this x86 box has no such device
+    : >"$T/initrd-phy-$o"
+    printf 'of:N*T*Cgoogle,lga-usb-phyC*\nof:N*T*Cgoogle,lga-usb-phy\n' >"$T/alias-$o-phy-google-usb"
+    GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
+    assert_rc "two vanished drivers, a device for neither: the gate passes" 0 "$?"
+    assert_has "the phy is let go too" "$(cat "$T/gate.out")" "info  phy-google-usb.ko: the kernel source of $g no longer carries it"
+    # ... but a device-tree device it would bind stops it, on whatever bus the device sits
+    mkdir -p "$T/sys/bus/of/devices/usb-phy"
+    echo "of:Nusb-phyTCgoogle,lga-usb-phy" >"$T/sys/bus/of/devices/usb-phy/modalias"      # the kernel's spelling: N<node>T<type>C<compatible>
+    GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
+    assert_rc "a device-tree device needs the vanished phy: the gate fails" 1 "$?"
+    assert_has "it names the device" "$(cat "$T/gate.out")" "INITRD_MAY_GO names it, but device usb-phy needs it"
+    rm -rf "$T/sys/bus/of"
     # an empty list: nothing is let go
     INITRD_MAY_GO= GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
     assert_rc "INITRD_MAY_GO empty: the gate fails" 1 "$?"
     assert_has "it says so" "$(cat "$T/gate.out")" "info  sata_inic162x.ko: not in INITRD_MAY_GO (empty)"
-    # a driver that binds other buses too (usb): never let go, whatever the list says
+    assert_has "for the phy as well" "$(cat "$T/gate.out")" "info  phy-google-usb.ko: not in INITRD_MAY_GO (empty)"
+    # aliases of other buses are held to the same rule: a matching usb device stops it, a foreign one does not
     printf 'pci:v00001101d00001622sv*sd*bc*sc*i*\nusb:v1101p1622d*dc*dsc*dp*ic*isc*ip*\n' >"$T/alias-$o-sata_inic162x"
+    mkdir -p "$T/sys/bus/usb/devices/1-1"
+    echo "usb:v1D6Bp0002d0500dc09dsc00dp01ic09isc00ip00" >"$T/sys/bus/usb/devices/1-1/modalias"                      # a USB 2.0 root hub: not the driver's device
     GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
-    assert_rc "aliases of other buses: the gate fails" 1 "$?"
-    assert_has "it names the alias" "$(cat "$T/gate.out")" "binds devices of other buses too (usb:"
+    assert_rc "a usb alias with no device for it: the gate passes" 0 "$?"
+    echo "usb:v1101p1622d0110dcE0dsc01dp01ic0Eisc01ip00" >"$T/sys/bus/usb/devices/1-1/modalias"                      # ... and the device itself
+    GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
+    assert_rc "a usb device needs it: the gate fails" 1 "$?"
+    assert_has "it names the device" "$(cat "$T/gate.out")" "INITRD_MAY_GO names it, but device 1-1 needs it (usb:v1101p1622d0110dcE0dsc01dp01ic0Eisc01ip00)"
+    rm -rf "$T/sys/bus/usb"
+    echo "pci:v00001101d00001622sv*sd*bc*sc*i*" >"$T/alias-$o-sata_inic162x"
     # the list but no aliases to read: not let go
     rm -f "$T/alias-$o-sata_inic162x"
     GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
@@ -1437,7 +1459,7 @@ run_scenario "the real build path: the kit's 128 GB patches replace the tree's 3
 run_scenario "running a stock kernel: the fallback is the newest 128 GB kernel" sc_40
 run_scenario "a twin that is installed already is not built again; --force-kernel and given packages still are" sc_41
 run_scenario "the module builder's kernel rules; the installer's syntax and options" sc_42
-run_scenario "the gate: a driver the new kernel source no longer carries goes free only with no device for it" sc_43
+run_scenario "the gate: drivers the new kernel source no longer carries go free only with no device for them, on any bus" sc_43
 
 for f in "$BASE"/sc.*/unhandled.log; do
     [ -e "$f" ] || continue

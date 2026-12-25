@@ -97,18 +97,16 @@ SYS=${HOST_UPDATE_SYSFS:-/sys}
 # Drivers the kernel source may lose without this box noticing. Since pve-kernel 7.0.14-34 the source
 # stands on an Ubuntu tree without the Initio SATA driver (Ubuntu-7.0.0-51.51 and later): a twin of
 # every later release has no sata_inic162x.ko, exactly like the stock kernel of that release, and
-# from 2026-12-11 to 12-20 the gate stopped every twin on that one line. A module is let go only
-# when no device on the PCI bus matches an alias of the module as the OLD kernel's tree carries it.
-INITRD_MAY_GO=${INITRD_MAY_GO-sata_inic162x}
+# from 2026-12-11 to 12-20 the gate stopped every twin on that one line. Ubuntu-7.0.0-58.58 (7.0.14-36)
+# dropped the Google USB phy too (an OF-only Android driver). A module is let go only when no device
+# on the box - any bus - matches an alias of the module as the OLD kernel's tree carries it.
+INITRD_MAY_GO=${INITRD_MAY_GO-"sata_inic162x phy-google-usb"}
 may_go() {          # may driver $1 (a module name) be absent from $NEW? Prints the reason; 0 = yes
     local m=$1 al a d ma
     case " $INITRD_MAY_GO " in *" $m "*) ;; *) echo "not in INITRD_MAY_GO (${INITRD_MAY_GO:-empty})"; return 1 ;; esac
     al=$(modinfo -k "$OLD" -F alias "$m" 2>/dev/null) || al=""
     [ -n "$al" ] || { echo "INITRD_MAY_GO names it, but the tree of $OLD does not tell its aliases"; return 1; }
-    for a in $al; do
-        case $a in pci:*) ;; *) echo "INITRD_MAY_GO names it, but it binds devices of other buses too ($a)"; return 1 ;; esac
-    done
-    for d in "$SYS"/bus/pci/devices/*; do
+    for d in "$SYS"/bus/*/devices/*; do
         [ -r "$d/modalias" ] || continue
         read -r ma <"$d/modalias"
         for a in $al; do
@@ -116,7 +114,7 @@ may_go() {          # may driver $1 (a module name) be absent from $NEW? Prints 
             case "$ma" in $a) echo "INITRD_MAY_GO names it, but device $(basename "$d") needs it ($ma)"; return 1 ;; esac
         done
     done
-    echo "the kernel source of $NEW no longer carries it, and no device on the PCI bus needs it (its aliases in the tree of $OLD against every PCI device)"
+    echo "the kernel source of $NEW no longer carries it, and no device on the bus needs it (its aliases in the tree of $OLD against the modalias of every device)"
 }
 lsinitramfs "$BOOT/initrd.img-$NEW" > "$D/initrd-$NEW.list" 2>/dev/null
 [ -s "$D/initrd-$NEW.list" ] && ok "initrd of $NEW lists $(grep -c '\.ko$' "$D/initrd-$NEW.list") modules" || bad "cannot list $BOOT/initrd.img-$NEW"
