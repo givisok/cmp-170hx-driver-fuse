@@ -262,6 +262,7 @@ echo "early/cpio/usr/share/iucode_tool/enable_microcode/microcode.bundle.bin"
 echo "usr/lib/modules/$k/kernel/drivers/ata/ahci.ko"
 echo "usr/lib/modules/$k/kernel/drivers/nvme/host/nvme.ko"
 [ -e "$R/initrd-lacks-vmbus" ] || echo "usr/lib/modules/$k/kernel/drivers/hv/hv_vmbus.ko"
+[ -e "$R/initrd-inic-$k" ] && echo "usr/lib/modules/$k/kernel/drivers/ata/sata_inic162x.ko"   # a kernel of the old source
 EOF
     cat >"$BIN/depmod" <<'EOF'
 #!/bin/bash
@@ -385,6 +386,7 @@ case "$*" in
     *"-p nvidia") printf 'cmp_a100_ss:cmpunlocker: A100-strapped CMP 170HX SM-speed unlock (int)\ncmp_lmr:cmpunlocker: CMP 170HX LOCAL_MEMORY_RANGE override (int)\n'
                  [ -e "$md/.has-p2p" ] && printf 'cmp_p2p:cmpunlocker: force the P2P caps (int)\n' ;;
     *"-F version nvidia") echo "615.71.09" ;;
+    *"-F alias "*) n=${@: -1}; cat "$R/alias-$2-$n" 2>/dev/null || exit 1 ;;   # the aliases of module $n in the tree of kernel $2
     *) exit 1 ;;
 esac
 EOF
@@ -1336,6 +1338,41 @@ tree_has_0016=y" "$(B)"
     assert_has "the installer knows --no-timers" "$(bash "$KIT/install.sh" --help)" "--no-timers"
 }
 
+sc_43() {     # the gate: a driver the new kernel's source no longer carries (sata_inic162x since pve-kernel 7.0.14-34)
+    local g=7.0.14-31-z2p128g-pve o=7.0.14-29-z2p128g-pve
+    mkdir -p "$T/gate" "$T/sys/bus/pci/devices/0000:02:00.0"
+    echo "pci:v0000126Fd00002269sv0000126Fsd00002269bc01sc08i02" >"$T/sys/bus/pci/devices/0000:02:00.0/modalias"   # the NVMe controller
+    : >"$T/initrd-inic-$o"                                   # the OLD initrd carries the Initio driver, as the host's does
+    echo "pci:v00001101d00001622sv*sd*bc*sc*i*" >"$T/alias-$o-sata_inic162x"
+    GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
+    assert_rc "no device for the vanished driver: the gate passes" 0 "$?"
+    assert_has "verdict" "$(cat "$T/gate.out")" "GATE: ALL PASS"
+    assert_has "it says what it let go and why" "$(cat "$T/gate.out")" "info  sata_inic162x.ko: the kernel source of $g no longer carries it, and no device on the PCI bus needs it"
+    assert_has "the initrd check passes" "$(cat "$T/gate.out")" "PASS  initrd module set: nothing from $o is missing in $g"
+    # a device that the vanished driver would bind: not allowed to go
+    mkdir -p "$T/sys/bus/pci/devices/0000:0f:00.0"
+    echo "pci:v00001101d00001622sv00001101sd00001622bc01sc01i8f" >"$T/sys/bus/pci/devices/0000:0f:00.0/modalias"
+    GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
+    assert_rc "a device needs the vanished driver: the gate fails" 1 "$?"
+    assert_has "it names the device" "$(cat "$T/gate.out")" "INITRD_MAY_GO names it, but device 0000:0f:00.0 needs it"
+    assert_has "and the line" "$(cat "$T/gate.out")" "FAIL  in the $o initrd but not in $g:  sata_inic162x.ko"
+    rm -rf "$T/sys/bus/pci/devices/0000:0f:00.0"
+    # an empty list: nothing is let go
+    INITRD_MAY_GO= GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
+    assert_rc "INITRD_MAY_GO empty: the gate fails" 1 "$?"
+    assert_has "it says so" "$(cat "$T/gate.out")" "info  sata_inic162x.ko: not in INITRD_MAY_GO (empty)"
+    # a driver that binds other buses too (usb): never let go, whatever the list says
+    printf 'pci:v00001101d00001622sv*sd*bc*sc*i*\nusb:v1101p1622d*dc*dsc*dp*ic*isc*ip*\n' >"$T/alias-$o-sata_inic162x"
+    GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
+    assert_rc "aliases of other buses: the gate fails" 1 "$?"
+    assert_has "it names the alias" "$(cat "$T/gate.out")" "binds devices of other buses too (usb:"
+    # the list but no aliases to read: not let go
+    rm -f "$T/alias-$o-sata_inic162x"
+    GATE_SKIP_GUARD=1 WORK=$T/gate bash "$KIT/prereboot-gate.sh" "$g" "$o" >"$T/gate.out" 2>&1
+    assert_rc "aliases unreadable: the gate fails" 1 "$?"
+    assert_has "it says so" "$(cat "$T/gate.out")" "the tree of $o does not tell its aliases"
+}
+
 # ---- run ----------------------------------------------------------------------------------------
 mkstubs "$BASE/bin"
 run_scenario "baseline: status and a run with nothing to do" sc_0
@@ -1382,6 +1419,7 @@ run_scenario "the real build path: the kit's 128 GB patches replace the tree's 3
 run_scenario "running a stock kernel: the fallback is the newest 128 GB kernel" sc_40
 run_scenario "a twin that is installed already is not built again; --force-kernel and given packages still are" sc_41
 run_scenario "the module builder's kernel rules; the installer's syntax and options" sc_42
+run_scenario "the gate: a driver the new kernel source no longer carries goes free only with no device for it" sc_43
 
 for f in "$BASE"/sc.*/unhandled.log; do
     [ -e "$f" ] || continue

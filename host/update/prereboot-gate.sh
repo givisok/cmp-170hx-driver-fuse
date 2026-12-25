@@ -11,7 +11,9 @@
 # host/modprobe.d/cmpunlocker-a100-ss.conf and host/gen3-boot).
 # The guard's names come from /etc/kernel-trial-guard.env (see kernel-trial-guard).
 # GATE_SKIP_GUARD=1 skips section 7 - for checking the kernel that is already running.
-# HOST_UPDATE_BOOT / HOST_UPDATE_LIBMOD / HOST_UPDATE_ETC / HOST_UPDATE_PROC_DRIVER_NVIDIA
+# INITRD_MAY_GO (space-separated module names, default "sata_inic162x"): drivers the kernel source
+# may lose - see section 4. An empty value lets nothing go.
+# HOST_UPDATE_BOOT / HOST_UPDATE_LIBMOD / HOST_UPDATE_ETC / HOST_UPDATE_SYSFS / HOST_UPDATE_PROC_DRIVER_NVIDIA
 # relocate the host paths; they exist for the offline test harness only.
 set -u
 NEW=${1:?new kernel version, e.g. 7.0.14-36-z2p128g-pve}
@@ -91,6 +93,31 @@ done < <(lsmod | awk 'NR>1{print $1,$2}')
 [ "$missing" = 0 ] && ok "all $(lsmod | awk 'NR>1' | wc -l) loaded modules are present in $NEW"
 
 echo "### 4. initrd"
+SYS=${HOST_UPDATE_SYSFS:-/sys}
+# Drivers the kernel source may lose without this box noticing. Since pve-kernel 7.0.14-34 the source
+# stands on an Ubuntu tree without the Initio SATA driver (Ubuntu-7.0.0-51.51 and later): a twin of
+# every later release has no sata_inic162x.ko, exactly like the stock kernel of that release, and
+# from 2026-12-11 to 12-20 the gate stopped every twin on that one line. A module is let go only
+# when no device on the PCI bus matches an alias of the module as the OLD kernel's tree carries it.
+INITRD_MAY_GO=${INITRD_MAY_GO-sata_inic162x}
+may_go() {          # may driver $1 (a module name) be absent from $NEW? Prints the reason; 0 = yes
+    local m=$1 al a d ma
+    case " $INITRD_MAY_GO " in *" $m "*) ;; *) echo "not in INITRD_MAY_GO (${INITRD_MAY_GO:-empty})"; return 1 ;; esac
+    al=$(modinfo -k "$OLD" -F alias "$m" 2>/dev/null) || al=""
+    [ -n "$al" ] || { echo "INITRD_MAY_GO names it, but the tree of $OLD does not tell its aliases"; return 1; }
+    for a in $al; do
+        case $a in pci:*) ;; *) echo "INITRD_MAY_GO names it, but it binds devices of other buses too ($a)"; return 1 ;; esac
+    done
+    for d in "$SYS"/bus/pci/devices/*; do
+        [ -r "$d/modalias" ] || continue
+        read -r ma <"$d/modalias"
+        for a in $al; do
+            # shellcheck disable=SC2254   # the alias is the pattern
+            case "$ma" in $a) echo "INITRD_MAY_GO names it, but device $(basename "$d") needs it ($ma)"; return 1 ;; esac
+        done
+    done
+    echo "the kernel source of $NEW no longer carries it, and no device on the PCI bus needs it (its aliases in the tree of $OLD against every PCI device)"
+}
 lsinitramfs "$BOOT/initrd.img-$NEW" > "$D/initrd-$NEW.list" 2>/dev/null
 [ -s "$D/initrd-$NEW.list" ] && ok "initrd of $NEW lists $(grep -c '\.ko$' "$D/initrd-$NEW.list") modules" || bad "cannot list $BOOT/initrd.img-$NEW"
 [ -e "$BOOT/initrd.img-$OLD" ] && lsinitramfs "$BOOT/initrd.img-$OLD" > "$D/initrd-$OLD.list" 2>/dev/null
@@ -104,6 +131,9 @@ if [ -s "$D/initrd-$OLD.list" ]; then
                           <(grep -E '\.ko$' "$D/initrd-$NEW.list" | sed -E 's#.*/##' | sort -u)); do
         # fine when the module moved from the initrd into the kernel itself
         grep -q -x -F -- "$(echo "${f%.ko}" | tr '-' '_')" "$NAMES" && { echo "info  $f is built into $NEW now"; continue; }
+        # fine too when the kernel source no longer carries the driver and no device on the bus needs it
+        why=$(may_go "${f%.ko}") && { echo "info  $f: $why"; continue; }
+        echo "info  $f: $why"
         gone="$gone $f"
     done
     [ -z "$gone" ] && ok "initrd module set: nothing from $OLD is missing in $NEW" || bad "in the $OLD initrd but not in $NEW: $gone"
@@ -122,7 +152,7 @@ grub_cfg="$BOOT/grub/grub.cfg"
 first=$(awk '/^menuentry .Proxmox VE GNU\/Linux. --class/,/^\}/ { if (match($0, /vmlinuz-[^ ]*/)) { print substr($0, RSTART, RLENGTH); exit } }' "$grub_cfg" 2>/dev/null)
 [ "$first" = "vmlinuz-$NEW" ] && ok "GRUB default entry boots $first" || bad "GRUB default entry boots '${first:-nothing}'"
 if [ -r "$ETC/default/grub" ] && grep -q '^GRUB_TOP_LEVEL=' "$ETC/default/grub"; then
-    bad "/etc/default/grub pins GRUB_TOP_LEVEL=$(sed -n -e 's/^GRUB_TOP_LEVEL=//' -e 's/^"//' -e 's/"$//p' "$ETC/default/grub" | head -1): the first menu entry is that kernel whatever is installed - take the pin out (the engine keeps a 32 GB -z2p kernel out of the menu itself)"
+    bad "/etc/default/grub pins GRUB_TOP_LEVEL=$(sed -n 's/^GRUB_TOP_LEVEL=//p' "$ETC/default/grub" | sed -e 's/^"//' -e 's/"$//' | head -1): the first menu entry is that kernel whatever is installed - take the pin out (the engine keeps a 32 GB -z2p kernel out of the menu itself)"
 fi
 grep -q "vmlinuz-$OLD" "$grub_cfg" 2>/dev/null && ok "fallback $OLD is in the menu" || bad "fallback $OLD is NOT in the menu"
 genv=$(grub-editenv list 2>/dev/null) || genv=""
