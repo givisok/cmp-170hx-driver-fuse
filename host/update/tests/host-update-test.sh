@@ -116,6 +116,7 @@ case " $* " in
     *" remove "*) st_del "${@: -1}"; exit 0 ;;
     *" satisfy "*)
         echo "apt-get satisfy $3" >>"$R/apt-satisfy.log"
+        case "$3" in *",,"*|*", ,"*", "*) echo "E: Problem parsing dependency: $3" >&2; exit 100 ;; esac   # as the real apt: no empty relation
         [ -e "$R/apt-satisfy-fails" ] && { echo "E: cannot satisfy" >&2; exit 100; }
         exit 0 ;;
     *" list --upgradable "*) exit 0 ;;
@@ -349,7 +350,7 @@ case "$1" in
         mkdir -p "$tree" "proxmox-kernel-$ver/debian"
         ( cd submodules/ubuntu-kernel && find . -type f ) | while read -r f; do
             mkdir -p "$tree/$(dirname "$f")"; cp "submodules/ubuntu-kernel/$f" "$tree/$f"; done
-        printf 'Source: proxmox-kernel-7.0\nSection: kernel\nBuild-Depends: fake-build-essential,\n fake-cc (>= 8),\n fake-rust | fake-rust2\n\nPackage: proxmox-kernel-fake\n' >"proxmox-kernel-$ver/debian/control"
+        printf 'Source: proxmox-kernel-7.0\nSection: kernel\nBuild-Depends: fake-build-essential,\n fake-cc (>= 8),\n fake-rust | fake-rust2,\n\nPackage: proxmox-kernel-fake\n' >"proxmox-kernel-$ver/debian/control"   # as the real one: every line ends with a comma, the last too
         for p in patches/kernel/990*.patch; do
             echo "applying patch '$p'"
             ( cd "$tree" && patch --batch -p1 ) <"$p" || { echo "patch failed: $p"; exit 2; }

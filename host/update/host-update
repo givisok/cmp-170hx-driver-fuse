@@ -496,7 +496,7 @@ build_depends() {         # the Build-Depends field of a debian/control file, co
 }
 
 build_debs() {
-    local n=$1 changes i=0
+    local n=$1 changes i=0 t
     kparts "$n"
     changes="proxmox-kernel-${KP_MAJMIN}_${n}_amd64.changes"
     cd "$KSRC" || fail "kernel sources not found at $KSRC"
@@ -507,6 +507,9 @@ build_debs() {
     # after a failed trial) - and dpkg then refuses it (seen 2026-12-01).
     deps=$(build_depends "proxmox-kernel-$KP_VER3/debian/control") || deps=""
     [ -n "$deps" ] || fail "no Build-Depends in proxmox-kernel-$KP_VER3/debian/control"
+    # pve-kernel's list ends with a comma ("zstd,"): apt forgives that alone, but not the empty relation of
+    # "zstd,, pkg-config" (2026-12-25). Whitespace, then the comma, then whitespace again.
+    t=${deps##*[![:space:]]}; deps=${deps%"$t"}; deps=${deps%,}
     rm -f proxmox-kernel-*-build-deps_*.deb      # left behind by earlier mk-build-deps runs
     log "kernel $n: build dependencies"
     apt-get satisfy -y "${deps}${BUILD_DEPS_EXTRA:+, $BUILD_DEPS_EXTRA}" >>"$RUN/build.log" 2>&1 \
