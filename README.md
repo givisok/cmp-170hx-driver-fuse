@@ -261,8 +261,8 @@ reuse.
   booted and confirmed by `postboot` on 2026-12-25; `host-update.timer` and `host-update-reboot.timer`
   are on. Still by hand: old kernels (22 packages were purged on 2026-12-25 by the rule "working,
   one rollback, the current stock" — the engine prunes nothing, and a night pass refuses to start
-  with less than 15 GB free on `/`) and the build tree (`proxmox-kernel-7.0.14`, ~34 GB, which the
-  next build replaces). The kit lives on branch `host-update-p2p`, not merged into `main` yet, and
+  with less than 15 GB free on `/`) and the build tree (`proxmox-kernel-7.0.14`, ~35 GB; removed by hand
+  after the update on 2026-12-25, but every build leaves it again). The kit lives on branch `host-update-p2p`, not merged into `main` yet, and
   mail from the host still reaches nobody.
 * P2P between the cards works only on the 128 GB BAR1 kernel (item 11, since 2026-12-20). Until then
   it did not work at all (X99 + PLX, NCCL went through SHM) — that story is in
