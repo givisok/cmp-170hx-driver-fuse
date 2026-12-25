@@ -63,6 +63,10 @@ MAIL_TO=${MAIL_TO:-root}
 MAIL_ON=${MAIL_ON:-1}
 BUILD_NICE=${BUILD_NICE:-15}
 BUILD_TIMEOUT_MIN=${BUILD_TIMEOUT_MIN:-180}
+BUILD_DEPS_EXTRA=${BUILD_DEPS_EXTRA-pkg-config}   # what pve-kernel's Build-Depends leave out on this host. The kernel source
+                                                  # Ubuntu-7.0.0-58.58 (pve-kernel 7.0.14-36) builds perf with a hard check for
+                                                  # pkg-config ("needed by babeltrace2"), and their control file does not list it:
+                                                  # their build chroots carry it (2026-12-25, 25 min of compiling for that line)
 KEEP_RUNS=${KEEP_RUNS:-12}
 MIN_FREE_MB=${MIN_FREE_MB:-15000}
 FORCE_MODULES=${HOST_UPDATE_FORCE_MODULES:-0}  # 1: rebuild cmpunlocker modules even where they exist
@@ -505,7 +509,7 @@ build_debs() {
     [ -n "$deps" ] || fail "no Build-Depends in proxmox-kernel-$KP_VER3/debian/control"
     rm -f proxmox-kernel-*-build-deps_*.deb      # left behind by earlier mk-build-deps runs
     log "kernel $n: build dependencies"
-    apt-get satisfy -y "$deps" >>"$RUN/build.log" 2>&1 \
+    apt-get satisfy -y "${deps}${BUILD_DEPS_EXTRA:+, $BUILD_DEPS_EXTRA}" >>"$RUN/build.log" 2>&1 \
         || fail "cannot install the build dependencies (see $RUN/build.log)"
     [ ! -e "$changes" ] || fail "$changes exists before the build - stale files in $KSRC"
     log "kernel $n: make deb (30-50 min, nice $BUILD_NICE)"
@@ -518,7 +522,12 @@ build_debs() {
         sleep 30
     done
     if [ ! -s "$changes" ]; then
-        log "kernel $n: the build ended without $changes. Tail of the build log:"
+        # the jobs of a parallel build end in any order: the last lines of the log are often the tail of a
+        # job that went well (2026-12-25: 800 lines below it "perf: pkg-config needed by babeltrace2 is missing")
+        log "kernel $n: the build ended without $changes. The error lines of the build log:"
+        grep -n -E '\*\*\*|(^|[^a-z])[Ee]rror:|Error [0-9]|Killed|No space left|write error' "$RUN/make-deb.log" 2>/dev/null \
+            | tail -n 8 | cut -c1-200 | while read -r l; do log "    $l"; done
+        log "kernel $n: tail of the build log:"
         tail -n 12 "$RUN/make-deb.log" 2>/dev/null | cut -c1-200 | while read -r l; do log "    $l"; done
         fail "the kernel build did not produce $changes (see $RUN/make-deb.log)"
     fi

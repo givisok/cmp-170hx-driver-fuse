@@ -359,6 +359,13 @@ case "$1" in
         echo "created build-directory: proxmox-kernel-$ver.prepared/" ;;
     deb)
         echo "make deb"
+        if [ -e "$R/make-deb-fails-mid" ]; then      # a parallel build whose failing job is not the one that ends last
+            echo "Makefile.config:209: *** Error: pkg-config needed by babeltrace2 is missing on this system, please install it.  Stop."
+            echo "make[3]: *** [Makefile.perf:286: sub-make] Error 2"
+            for j in $(seq 1 20); do echo "  LD [M]  drivers/example_$j.ko"; done
+            echo "make[1]: Leaving directory '/root/kernel-p2p/pve-kernel/proxmox-kernel-7.0.14'"
+            exit 2
+        fi
         [ -e "$R/make-deb-fails" ] && { echo "make: *** [deb] Error 2"; exit 2; }
         sleep 1
         kver="$ver-$(getv KREL)$(getv KREL_EXTRA)-pve"
@@ -1026,6 +1033,15 @@ sc_29() {      # the build itself fails or its result lacks the patches: reporte
     assert_rc "build failed" 1 "$(rc)"
     assert_has "log names it" "$(elogs)" "the kernel build did not produce proxmox-kernel-7.0_7.0.14-31_amd64.changes"
     assert_has "log shows the tail of make" "$(elogs)" "make: *** [deb] Error 2"
+    # a failure far above the tail of the log (the host, 2026-12-25: perf without pkg-config) is shown by its own line
+    : >"$T/make-deb-fails-mid"; rm -f "$T/make-deb-fails"; rm -rf "$T"/state/runs/*
+    engine run --force-kernel 7.0.14-31 --build-only --no-reboot
+    assert_rc "build failed in a parallel job" 1 "$(rc)"
+    assert_has "the error line from the middle of the log is reported" "$(elogs)" "pkg-config needed by babeltrace2 is missing on this system"
+    assert_has "with its make line" "$(elogs)" "make[3]: *** [Makefile.perf:286: sub-make] Error 2"
+    assert_has "after the tail too" "$(elogs)" "make[1]: Leaving directory"
+    rm -f "$T/make-deb-fails-mid"
+    assert_has "the build dependencies carry the kit's extra ones" "$(cat "$T/apt-satisfy.log")" "fake-build-essential, fake-cc (>= 8), fake-rust | fake-rust2, pkg-config"
     rm -f "$T/make-deb-fails"; : >"$T/make-drops-patches"; rm -rf "$T"/state/runs/*
     engine run --force-kernel 7.0.14-31 --build-only --no-reboot
     assert_rc "tree without the patches" 1 "$(rc)"
